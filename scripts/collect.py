@@ -326,6 +326,163 @@ def a_faire(dossier):
     return sortie
 
 
+TYPES_REVUE = {"plan": "Plan à valider", "review": "Relecture avant commit", "annotate": "Document à annoter"}
+
+
+def dossier_plannotator(cfg, env=None):
+    """Le dossier de données de Plannotator (réglage « plannotator », sinon l'endroit habituel), ou ""
+    quand le réglage vaut false ou qu'il n'y en a pas."""
+    env = os.environ if env is None else env
+    regle = cfg.get("plannotator")
+    if regle is False:
+        return ""
+    if isinstance(regle, str) and regle.strip():
+        return os.path.expanduser(regle.strip())
+    if env.get("PLANNOTATOR_DATA_DIR"):
+        return env["PLANNOTATOR_DATA_DIR"]
+    maison = os.path.join(HOME, ".plannotator")
+    if os.path.isdir(maison):
+        return maison
+    return os.path.join(env["XDG_DATA_HOME"], "plannotator") if env.get("XDG_DATA_HOME") else ""
+
+
+def vivant(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+PARLE_DE_REVUE = re.compile(r"plannotator|approve|relecture|revue|review", re.I)
+
+
+def dernier_message(cli, port=0, octets=524288):
+    """Ce que Claude a écrit dans une session à propos de la revue qu'elle a ouverte, sur une ligne :
+    parmi ses derniers textes, le plus récent qui cite le port de la revue, sinon le plus récent qui
+    parle d'une revue, sinon le tout dernier ; ou ""."""
+    textes = []
+    for chemin in glob.glob(os.path.join(HOME, ".claude", "projects", "*", f"{cli}.jsonl")):
+        try:
+            with open(chemin, "rb") as f:
+                f.seek(0, 2)
+                f.seek(max(0, f.tell() - octets))
+                lignes = f.read().decode("utf-8", "replace").splitlines()
+        except Exception:
+            continue
+        for ligne in reversed(lignes):
+            if '"assistant"' not in ligne:
+                continue
+            try:
+                x = json.loads(ligne)
+            except Exception:
+                continue
+            c = (x.get("message") or {}).get("content")
+            if x.get("type") != "assistant" or x.get("isSidechain") or not isinstance(c, list):
+                continue
+            texte = " ".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text").strip()
+            if texte:
+                textes.append(" ".join(texte.split()))
+            if len(textes) >= 12:
+                break
+        if textes:
+            break
+    return choisir_message(textes, port)
+
+
+def choisir_message(textes, port=0):
+    """`textes` : du plus récent au plus ancien."""
+    if port:
+        for t in textes:
+            if re.search(rf"\b{int(port)}\b", t):
+                return t
+    for t in textes:
+        if PARLE_DE_REVUE.search(t):
+            return t
+    return textes[0] if textes else ""
+
+
+def sessions_par_cli():
+    """Les sessions de l'app, par identifiant Claude."""
+    connues = {}
+    for f in glob.glob(os.path.join(SESSIONS, "*", "*", "local_*.json")):
+        try:
+            d = json.load(open(f))
+        except Exception:
+            continue
+        if d.get("cliSessionId"):
+            connues[d["cliSessionId"]] = d
+    return connues
+
+
+def phrase_courte(texte, maxi=300):
+    """Un message ramené à une phrase lisible dans le panneau : sans marques de mise en forme, coupé
+    à la fin d'une phrase quand il y en a une, sinon à un mot, avec « … »."""
+    t = re.sub(r"[*`]+|(?<!\w)_+|_+(?!\w)|(?:^|(?<=\s))[#>]+\s", "", texte)
+    t = " ".join(t.split())
+    if len(t) <= maxi:
+        return t
+    debut = t[:maxi]
+    fin = max(debut.rfind(". "), debut.rfind(" : "), debut.rfind(" ; "))
+    if fin > maxi // 2:
+        return debut[:fin + 1].rstrip(" :;")
+    return debut[:debut.rfind(" ")].rstrip(",;: ") + "…"
+
+
+def titre_du_fichier(chemin):
+    """Le premier titre d'un document relu (« # … »), ou "" : ce que le document dit de lui-même."""
+    if not os.path.isfile(chemin) or os.path.getsize(chemin) > 2 * 1024 * 1024:
+        return ""
+    try:
+        with open(chemin, encoding="utf-8", errors="replace") as f:
+            for _ in range(40):
+                ligne = f.readline()
+                if not ligne:
+                    break
+                if ligne.startswith("#"):
+                    return ligne.lstrip("#").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def revues(dossier, dossier_reglages="", en_vie=vivant, message=dernier_message, connues=sessions_par_cli):
+    """Les revues Plannotator ouvertes : Plannotator tient un fichier par revue (« sessions/<pid>.json »).
+    Pour chacune : son type, son adresse, la session Claude qui l'a lancée et une phrase qui dit ce
+    qu'elle décide. La phrase vient de ce qui est relu maintenant, jamais d'un résumé plus ancien que
+    la revue : le titre du document relu, sinon le dernier message de la session (elle attend la
+    décision, c'est donc ce qu'elle a écrit en ouvrant la revue), sinon le nom de ce qui est relu.
+    Une revue dont le processus ne tourne plus n'est pas listée."""
+    if not dossier:
+        return []
+    ouvertes = []
+    for f in sorted(glob.glob(os.path.join(dossier, "sessions", "*.json"))):
+        try:
+            x = json.load(open(f))
+        except Exception:
+            continue
+        if not isinstance(x, dict) or not x.get("url") or not en_vie(x.get("pid") or 0):
+            continue
+        ouvertes.append(x)
+    if not ouvertes:
+        return []
+    # Leur titre et leur identifiant d'app.
+    connues = connues()
+    sortie = []
+    for x in ouvertes:
+        cli = str(x.get("hostSession") or "").split(":")[-1]
+        d = connues.get(cli) or {}
+        cible = os.path.basename(str(x.get("target") or "").rstrip("/"))
+        phrase = titre_du_fichier(str(x.get("target") or "")) or (message(cli, x.get("port") or 0) if cli else "") or cible
+        mode = str(x.get("mode") or "")
+        sortie.append({"port": x.get("port") or 0, "url": str(x["url"]), "type": TYPES_REVUE.get(mode, mode or "Revue"),
+                       "session": (d.get("title") or "")[:80], "sessionId": d.get("sessionId") or "",
+                       "phrase": masque(phrase_courte(phrase)), "cible": cible[:80]})
+    return sortie
+
+
 def est_suivie(titre, prefixes):
     """Vrai si le titre commence par l'un des débuts à suivre (réglage « suivre »), sans tenir compte de la casse."""
     t = str(titre or "").strip().lower()
@@ -404,7 +561,9 @@ def sessions(cli_id, suivre=(), vus=None, epingles=None):
             s["vu"] = True
         if etat_fini_non_vu(s):
             s["raison"] = "elle a fini, et tu ne l'as pas ouverte depuis"
-        if d.get("isArchived") and s["etat"] in ("fini", "inactif"):
+        # Archivée : son dernier tour est du passé, même s'il finissait sur une question. Seul un
+        # travail encore en cours garde son vrai état.
+        if d.get("isArchived") and s["etat"] != "travaille":
             s["etat"], s["raison"] = "fini", "elle est archivée, et gardée ici parce que tu la suis"
         out.append(s)
     rang = {"attend toi": 0, "travaille": 1, "à relire": 2, "fini": 3, "inactif": 4}
@@ -757,6 +916,7 @@ def main():
             "systeme": systeme(cfg), "configErreur": cfg_err, "heure": time.strftime("%H:%M:%S"),
             "sombre": theme_sombre(), "essai": essai_actif(cfg), "qct": chemin_qct(cfg),
             "aFaire": a_faire(os.path.dirname(cfg_path)),
+            "revues": revues(dossier_plannotator(cfg), os.path.dirname(cfg_path)),
             "sansRepo": not str(cfg.get("repo") or "").strip(),
             "labelOk": str(cfg.get("labelOk") or "").strip(),
             "avecGarde": bool(str(cfg.get("garde") or "").strip()),

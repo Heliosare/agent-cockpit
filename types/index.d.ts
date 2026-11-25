@@ -76,8 +76,13 @@ export type Tache = { libelle: string; texte: string; court?: string }
 /** Une chose mise de côté pour plus tard (« a-faire.json »). `pour` : AAAA-MM-JJ. `session` : celle à rouvrir. */
 export type AFaire = { id: string; texte: string; detail?: string; pour?: string; session?: string }
 
+/** Une revue Plannotator ouverte : un plan, une relecture avant commit ou un document, qui attend la personne. */
+export type Revue = { port: number; url: string; type: string; session: string; sessionId?: string; phrase: string; cible: string }
+
 export type Snapshot = {
   sessions: Session[]
+  /** Les revues Plannotator ouvertes, montrées dans « À valider ». */
+  revues?: Revue[]
   /** La liste « À faire », montrée dans le groupe épinglé. */
   aFaire?: AFaire[]
   piles: Pile[]
@@ -116,7 +121,7 @@ export type Snapshot = {
 }
 
 /** Ce qu'un bouton demande à Claude : un texte à trous, voir CONSIGNES_DEFAUT. */
-export type Consignes = { tester?: string; merger?: string; lancer?: string; ok?: string }
+export type Consignes = { tester?: string; merger?: string; lancer?: string; ok?: string; valider?: string }
 
 /** Ce que la garde reproche à une PR : les fichiers de tests touchés, et combien de changements dans chacun. */
 export type DetailGarde = { etat: 'en cours' | 'pret' | 'echec'; fichiers: { fichier: string; changements: number }[] }

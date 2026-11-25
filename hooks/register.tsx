@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { AFaire, CleTri, Consignes, DetailGarde, EtatSession, Fiche, Pile, Pr, Resume, Session, Snapshot, Tache, Tri, Vue } from '../types'
+import type { AFaire, CleTri, Consignes, DetailGarde, EtatSession, Fiche, Pile, Pr, Resume, Revue, Session, Snapshot, Tache, Tri, Vue } from '../types'
 
 const PANE = 'cockpit'
 // The pane's title, unless the settings give another (« titre »).
@@ -66,6 +66,8 @@ Avant chaque merge : lis la PR et ses commentaires, vérifie que ses contrôles 
 Après chaque merge : arrête les serveurs locaux de cette PR et supprime son worktree. Puis mets à jour les piles gardées (« piles » des réglages) avec la branche de base, sans écraser une modification locale (s'il y en a une, dis-le), et vérifie qu'elles répondent ; redémarre-les si besoin.
 À la fin : une ligne par PR, mergée ou non, et l'état des piles gardées.`,
   lancer: 'Lance la pile locale « {nom} » (port {port}){detail}. Ne pousse rien.',
+  valider: `Je valide la revue Plannotator « {type} » de la session « {session} » (port {port}, {cible}).
+C'est mon accord pour cette revue seulement. Si tu n'es pas cette session, transmets-le-lui en citant ces mots, sans rien y ajouter.`,
   ok: '{label} #{numero} : je valide la modification des tests verrouillés listés ({fichiers}). Ajoute seulement le label {label} sur #{numero}, pas de merge.',
 }
 
@@ -1493,6 +1495,73 @@ export const register: Register = on => {
       </Box>
     )
 
+    // « À valider »: the Plannotator reviews that are open, one row each: what
+    // it is, which session asked, what it decides. « Ouvrir » brings its page
+    // back; « Je valide » only sends the person's words to Claude, here.
+    const revues = data.revues ?? []
+    const ligneRevue = (r: Revue) => {
+      const cle = `valider-${r.port}`
+      const envoye = (v.ouverts ?? []).includes(`valide-${r.port}`)
+      const demande = (v.ouverts ?? []).includes(cle)
+      const basculer = (quoi: string) =>
+        update($, vue, (x: Vue) => {
+          const o = x.ouverts ?? []
+          return { ...VUE_DEFAUT, ...x, ouverts: o.includes(quoi) ? o.filter(i => i !== quoi) : [...o, quoi] }
+        })
+      return (
+        <Box key={`revue-${r.port}`} flexDirection="column" rowGap="xs" paddingX={1}>
+          <Text>
+            <Text weight="semibold">{r.type}</Text>
+            {r.session ? ` · ${r.session}` : ''}
+          </Text>
+          <Text size="footnote">{r.phrase}</Text>
+          <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} rowGap="xs">
+            {puce(`ouvrir-revue-${r.port}`, `Ouvrir ${G.ouvrir}`, () => $.process.run(['/usr/bin/open', r.url]))}
+            {envoye ? (
+              <Text size="footnote" color="success">
+                Validation envoyée à Claude
+              </Text>
+            ) : demande ? (
+              <>
+                <Button
+                  key={`valider-confirmer-${r.port}`}
+                  variant="primary"
+                  label="Oui, je valide"
+                  onPress={async () => {
+                    await update($, vue, (x: Vue) => {
+                      const o = (x.ouverts ?? []).filter(i => i !== cle)
+                      return { ...VUE_DEFAUT, ...x, ouverts: [...o, `valide-${r.port}`] }
+                    })
+                    await envoyer(
+                      $,
+                      remplir(consignes.valider, { type: r.type, session: r.session || 'inconnue', port: r.port, cible: r.cible, url: r.url }),
+                      `ta validation de la revue (port ${r.port})`,
+                    )
+                  }}
+                />
+                <Button key={`valider-annuler-${r.port}`} plain label="Annuler" onPress={() => void basculer(cle)} />
+              </>
+            ) : (
+              puce(cle, 'Je valide…', () => basculer(cle))
+            )}
+            <Text size="footnote" dimColor>{`port ${r.port}`}</Text>
+          </Box>
+        </Box>
+      )
+    }
+    const blocValider = () =>
+      revues.length === 0 ? null : (
+        <Box key="groupe-valider" flexDirection="column">
+          <Box flexDirection="row" alignItems="center" gap={1} paddingX={1} backgroundColor={terminal ? undefined : pal.bande}>
+            <Text weight="bold">À VALIDER</Text>
+            <Text dimColor>{`${revues.length} · revues Plannotator ouvertes`}</Text>
+          </Box>
+          <Box flexDirection="column" rowGap={1} paddingY="xs">
+            {revues.map(ligneRevue)}
+          </Box>
+        </Box>
+      )
+
     const groupe = (g: DefGroupe) => {
       const rangs = duGroupe(g.cle)
       const plie = (v.replies ?? []).includes(g.cle)
@@ -1715,7 +1784,9 @@ export const register: Register = on => {
               <Text dimColor>PR : chargement…</Text>
             </Box>
           ) : null}
-          {groupes.map(groupe)}
+          {groupes.filter(g => g.cle === 'tete').map(groupe)}
+          {blocValider()}
+          {groupes.filter(g => g.cle !== 'tete').map(groupe)}
           {toutes.length === 0 ? (
             <Box paddingX={1}>
               <Text dimColor>Aucune session active, aucune PR ouverte.</Text>

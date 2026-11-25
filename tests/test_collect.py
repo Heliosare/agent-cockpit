@@ -251,6 +251,57 @@ class Classement(unittest.TestCase):
         self.assertTrue(collect.classer_session(session("completed", HEURE, [pr("MERGED")]), NOW)["livree"])
         self.assertEqual(collect.classer_session(session("completed", HEURE, [pr("OPEN", own=False)]), NOW)["prsOuvertes"], [])
 
+    def test_revues_plannotator_ouvertes(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as dossier:
+            self.assertEqual(collect.revues(dossier), [])
+            os.makedirs(os.path.join(dossier, "sessions"))
+            def revue(pid, **plus):
+                json.dump({"pid": pid, "port": 5000 + pid, "url": f"http://localhost:{5000 + pid}", "mode": "review",
+                           "target": "/Users/moi/projet/mon-worktree/", "hostSession": "claude-code:cli-x", **plus},
+                          open(os.path.join(dossier, "sessions", f"{pid}.json"), "w"))
+            revue(1)
+            revue(2, mode="plan")
+            revue(3)  # son processus ne tourne plus : la revue est fermée
+            app = lambda: {"cli-x": {"sessionId": "local_x", "title": "Ma session"}}
+            r = collect.revues(dossier, dossier, en_vie=lambda pid: pid != 3, message=lambda cli, port=0: "Le plan tient en trois étapes.", connues=app)
+            self.assertEqual((r[0]["session"], r[0]["sessionId"]), ("Ma session", "local_x"))
+            self.assertEqual([(x["port"], x["type"]) for x in r], [(5001, "Relecture avant commit"), (5002, "Plan à valider")])
+            self.assertEqual(r[0]["cible"], "mon-worktree")
+            self.assertEqual(r[0]["phrase"], "Le plan tient en trois étapes.")
+            # Un document relu dit lui-même ce qu'il décide : son titre passe avant le dernier message.
+            doc = os.path.join(dossier, "plan.md")
+            open(doc, "w").write("\n# Refonte du formulaire\n\nTexte.\n")
+            revue(4, mode="annotate", target=doc)
+            r = collect.revues(dossier, dossier, en_vie=lambda pid: pid == 4, message=lambda cli, port=0: "Autre chose.", connues=app)
+            self.assertEqual((r[0]["type"], r[0]["phrase"], r[0]["cible"]), ("Document à annoter", "Refonte du formulaire", "plan.md"))
+            # Un résumé express plus ancien que la revue n'est jamais repris.
+            json.dump({"local_x": {"etat": "pret", "texte": "📌 Vieux résumé"}}, open(os.path.join(dossier, "resumes.json"), "w"))
+            r = collect.revues(dossier, dossier, en_vie=lambda pid: pid == 1, message=lambda cli, port=0: "Fusion faite, un seul conflit.", connues=app)
+            self.assertEqual(r[0]["phrase"], "Fusion faite, un seul conflit.")
+            # Sans message lisible : ce qui est relu.
+            self.assertEqual(collect.revues(dossier, dossier, en_vie=lambda pid: pid == 1, message=lambda cli, port=0: "", connues=app)[0]["phrase"], "mon-worktree")
+
+    def test_message_qui_parle_de_la_revue(self):
+        textes = ["Les tests tournent encore.", "J'attends ton Approve.", "La revue est ouverte sur http://localhost:5123 : fusion faite.", "Vieux message."]
+        self.assertTrue(collect.choisir_message(textes, 5123).startswith("La revue est ouverte"))
+        self.assertEqual(collect.choisir_message(textes, 9999), "J'attends ton Approve.")
+        self.assertEqual(collect.choisir_message(["Rien à voir.", "Avant."]), "Rien à voir.")
+        self.assertEqual(collect.choisir_message([]), "")
+
+    def test_phrase_courte(self):
+        self.assertEqual(collect.phrase_courte("## Titre : la PR #12 et mon_fichier"), "Titre : la PR #12 et mon_fichier")
+        self.assertEqual(collect.phrase_courte("**Fusion** faite : `un` seul conflit."), "Fusion faite : un seul conflit.")
+        longue = "Première phrase assez longue pour compter. " * 5 + "Suite " * 80
+        self.assertTrue(collect.phrase_courte(longue).endswith("compter."))
+        self.assertTrue(collect.phrase_courte("mot " * 200).endswith("…"))
+        self.assertLessEqual(len(collect.phrase_courte("mot " * 200)), 301)
+
+    def test_dossier_plannotator(self):
+        self.assertEqual(collect.dossier_plannotator({"plannotator": False}, {}), "")
+        self.assertEqual(collect.dossier_plannotator({"plannotator": "/ailleurs/pn"}, {}), "/ailleurs/pn")
+        self.assertEqual(collect.dossier_plannotator({}, {"PLANNOTATOR_DATA_DIR": "/donnees/pn"}), "/donnees/pn")
+
     def test_liste_a_faire(self):
         import tempfile
         with tempfile.TemporaryDirectory() as dossier:

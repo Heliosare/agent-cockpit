@@ -80,10 +80,11 @@ Au premier lancement, le panneau pose `~/.claude/agent-cockpit/config.json`. Le 
 | `rafraichirSecondes`, `prsSecondes` | Le rythme : les sessions et les serveurs toutes les 30 s, GitHub toutes les 90 s. |
 | `taches` | Tes boutons : `court` (le texte du bouton), `libelle` (son nom complet) et `texte` (la consigne envoyée à Claude). |
 | `piles` | Les serveurs locaux à toujours montrer : `nom`, `port`, et soit `lanceur` (son nom dans `~/.claude/launch.json`), soit `dossier` et `commande`. Ceux de `launch.json` qui tournent s'ajoutent tout seuls. |
-| `consignes` | Pour réécrire ce que les boutons demandent à Claude : `tester`, `merger`, `lancer` et `ok`. |
+| `consignes` | Pour réécrire ce que les boutons demandent à Claude : `tester`, `merger`, `lancer`, `ok` et `valider`. |
 | `suivre` | Des débuts de titre, par exemple `["MVP"]`. Une session dont le titre commence ainsi reste visible une fois terminée, même archivée, dans un groupe « Suivi ». Elle est aussi listée dans son propre panneau. |
 | `epingles` | Des sessions à garder tout en haut du tableau, sous un surnom : `[{ "titre": "début du titre", "nom": "Surnom" }]`. |
 | *(fichier `a-faire.json`)* | À côté des réglages : ta liste « À faire (N) », montrée dans le groupe épinglé. `[{ "id": "t1", "texte": "…", "detail": "…", "pour": "AAAA-MM-JJ", "session": "local_…" }]`. Tu l'alimentes par « + À faire » sous une session qui t'attend, par `/cockpit afaire <texte>`, ou en demandant à Claude d'y écrire ; « ✓ » retire une ligne. |
+| `plannotator` | Les revues Plannotator ouvertes (plan à valider, relecture avant commit, document à annoter) s'affichent dans un groupe « À valider » : la session qui l'a lancée, ce que ça décide, « Ouvrir » et « Je valide ». Son dossier de données est trouvé tout seul ; donne un chemin pour en changer, ou `false` pour couper ce groupe. « Je valide » envoie seulement ta phrase à Claude (`consignes.valider`). |
 | `reponses` | Les réponses proposées sous une session qui t'a posé une question (par défaut : Oui, Non, Suis ta recommandation). Un clic envoie la réponse à cette session. |
 | `qct` | Le chemin d'un script de résumé (voir plus bas), ou `false` pour s'en passer. |
 

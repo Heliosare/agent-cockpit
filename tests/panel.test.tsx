@@ -1201,6 +1201,40 @@ test('une session qui n\'attend que le merge de sa PR n\'est pas une tâche de p
   await ui.unmount()
 })
 
+test('« À valider » : une ligne par revue Plannotator ouverte, « Ouvrir » et « Je valide » en deux temps', async ($, on) => {
+  const revues = [
+    { port: 5123, url: 'http://localhost:5123', type: 'Relecture avant commit', session: 'Bug prod', sessionId: 'local_a', phrase: 'Correctif du formulaire, tests verts.', cible: 'mon-worktree' },
+  ]
+  const { sent, ran } = await lancer($, on, { ...SNAP, revues })
+  const ui = await $.ui.mount(pane())
+  expect(await ui.find({ type: 'Text', text: 'À VALIDER' })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: 'Correctif du formulaire, tests verts.' })).toBeTruthy()
+  // Avant « À toi » : c'est ce qui bloque une session.
+  const titres = (await ui.findAll({ type: 'Text' })).map((t: { text: string }) => t.text)
+  expect(titres.indexOf('À VALIDER')).toBeLessThan(titres.indexOf('À TOI'))
+  await ui.press({ key: 'ouvrir-revue-5123' })
+  expect(ran).toContainEqual(['/usr/bin/open', 'http://localhost:5123'])
+  // « Je valide… » ne part pas au premier clic.
+  await ui.press({ key: 'valider-5123' })
+  expect(sent).toEqual([])
+  await ui.press({ key: 'valider-confirmer-5123' })
+  expect(sent).toHaveLength(1)
+  expect(sent[0]).toContain('Je valide la revue Plannotator « Relecture avant commit » de la session « Bug prod » (port 5123, mon-worktree).')
+  // Envoyé une fois : le bouton laisse place à ce qui a été fait.
+  expect(await ui.find({ type: 'Text', text: 'Validation envoyée à Claude' })).toBeTruthy()
+  expect(await ui.find({ key: 'valider-5123' })).toBeUndefined()
+  // Rien d'autre qu'un « open » et la collecte n'a été lancé : le panneau ne valide rien lui-même.
+  for (const argv of ran) expect(['/usr/bin/python3', '/usr/bin/open', '/bin/zsh']).toContain(argv[0])
+  await ui.unmount()
+})
+
+test('sans revue ouverte, pas de groupe « À valider »', async ($, on) => {
+  await lancer($, on)
+  const ui = await $.ui.mount(pane())
+  expect(await ui.find({ type: 'Text', text: 'À VALIDER' })).toBeUndefined()
+  await ui.unmount()
+})
+
 test('au survol d\'une pastille : pourquoi cet état', async ($, on) => {
   const snap = { ...SNAP, sessions: SNAP.sessions.map(s => (s.id === 'local_b' ? { ...s, raison: '2 tâches de fond en cours' } : s)) }
   await lancer($, on, snap)
