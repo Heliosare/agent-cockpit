@@ -49,6 +49,8 @@ export type Pr = {
   conflit: boolean
   /** GitHub n'a pas encore dit si elle est mergeable : ni prête ni en conflit pour l'instant. */
   calcul?: boolean
+  /** The person's approval label is asked for (by the PR's text, or by a red guard) and not set. */
+  okRequis?: boolean
   /** Son merge vient d'être demandé à Claude : elle ne se coche plus. */
   enMerge?: boolean
   /** Pas mise à jour depuis des jours. Le panneau ne range à part que celles qui seraient « bloquées ». */
@@ -81,6 +83,8 @@ export type Revue = { port: number; url: string; type: string; session: string; 
 
 export type Snapshot = {
   sessions: Session[]
+  /** La session qui affiche le panneau. */
+  moi?: { favori: boolean; id?: string }
   /** Les revues Plannotator ouvertes, montrées dans « À valider ». */
   revues?: Revue[]
   /** La liste « À faire », montrée dans le groupe épinglé. */
@@ -121,7 +125,7 @@ export type Snapshot = {
 }
 
 /** Ce qu'un bouton demande à Claude : un texte à trous, voir CONSIGNES_DEFAUT. */
-export type Consignes = { tester?: string; merger?: string; lancer?: string; ok?: string; valider?: string }
+export type Consignes = { tester?: string; merger?: string; lancer?: string; ok?: string; valider?: string; relais?: string }
 
 /** Ce que la garde reproche à une PR : les fichiers de tests touchés, et combien de changements dans chacun. */
 export type DetailGarde = { etat: 'en cours' | 'pret' | 'echec'; fichiers: { fichier: string; changements: number }[] }
@@ -153,7 +157,9 @@ export type Vue = {
   /** Les piles arrêtées sont dépliées sous « Localhost ». */
   pilesArretees: boolean
   /** Les sessions auxquelles une réponse a été envoyée depuis le panneau : le mot envoyé, et l'activité de la session à ce moment. */
-  repondu: Record<string, { mot: string; activite: number }>
+  repondu: Record<string, { mot: string; activite: number; relayee?: boolean }>
+  /** A reply that could not be sent, by session: why. */
+  echecs?: Record<string, string>
   /** Les groupes repliés : seule leur bande reste. */
   replies: string[]
   /** Les sessions dont le résumé préparé d'avance est affiché sous la ligne. */

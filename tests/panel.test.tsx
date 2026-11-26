@@ -102,6 +102,10 @@ const RESUME = [
 let etatsGitHub: Record<string, string> = {}
 
 // Nothing sits beneath the plugin: each hook here stands for the engine.
+// What the app answers to a message for another session, and to a prompt of the pane's.
+let joignable: 'oui' | 'non' | 'erreur' = 'oui'
+let promptRefuse = false
+
 async function lancer(
   $: any,
   on: any,
@@ -111,6 +115,8 @@ async function lancer(
   config: string | null = CONFIG,
 ) {
   etatsGitHub = {}
+  joignable = 'oui'
+  promptRefuse = false
   const ran: string[][] = []
   const sent: string[] = []
   const toasts: string[] = []
@@ -177,9 +183,11 @@ async function lancer(
   })
   on('session.send', (_: unknown, e: { to: unknown; text: string }) => {
     envois.push({ to: e.to, text: e.text })
-    return { isDelivered: true }
+    if (joignable === 'erreur') throw new Error('no live session on this machine has this id')
+    return joignable === 'oui' ? { isDelivered: true } : { isDelivered: false, reason: 'this session is not running' }
   })
   on('prompt.submit', (_: unknown, e: { text: string }) => {
+    if (promptRefuse) throw new Error('prompt refusé')
     sent.push(e.text)
     return { text: e.text }
   })
@@ -1413,5 +1421,63 @@ test('une session épinglée est tout en haut, quel que soit son état', async (
   const ui = await $.ui.mount(pane())
   expect(await ui.find({ type: 'Text', text: 'ÉPINGLÉ' })).toBeTruthy()
   expect((await rangs(ui))[0]).toBe('Sans suite')
+  await ui.unmount()
+})
+
+for (const cas of ['non', 'erreur'] as const) {
+  test(`répondre à une session qui ne tourne pas (${cas}) : la réponse part dans la session du panneau, qui la transmet`, async ($, on) => {
+    const { envois, sent, toasts } = await lancer($, on)
+    joignable = cas
+    const ui = await $.ui.mount(pane())
+    await ui.press({ key: 'rep-local_a-0' })
+    // Les deux adresses de la session ont été essayées, sans succès.
+    expect(envois).toHaveLength(2)
+    // Le relais : le nom de la session, son identifiant, sa question et le mot exact.
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toContain('local_a')
+    expect(sent[0]).toContain('Sa question : « réponds à la question ».')
+    expect(sent[0]).toContain('Ma réponse, mot pour mot : « Oui ».')
+    expect(toasts.at(-1)).toContain('Réponse confiée à Claude ici')
+    expect(await ui.find({ type: 'Text', text: 'Réponse confiée à Claude ici, qui la transmet : Oui' })).toBeTruthy()
+    expect(await ui.find({ key: 'rep-local_a-0' })).toBeUndefined()
+    await ui.unmount()
+  })
+}
+
+test('une réponse que rien n’a pu envoyer reste signalée en rouge, et les boutons restent pour réessayer', async ($, on) => {
+  const { sent, toasts } = await lancer($, on)
+  joignable = 'non'
+  promptRefuse = true
+  const ui = await $.ui.mount(pane())
+  await ui.press({ key: 'rep-local_a-0' })
+  expect(sent).toEqual([])
+  expect(toasts.at(-1)).toContain('Réponse non envoyée : ')
+  expect(await ui.find({ type: 'Text', text: /^Non envoyée : .+ Réessaie, ou ouvre la session avec ↗\.$/ })).toBeTruthy()
+  expect(await ui.find({ key: 'rep-local_a-0' })).toBeTruthy()
+  // Un nouvel essai qui passe efface la ligne rouge.
+  promptRefuse = false
+  await ui.press({ key: 'rep-local_a-0' })
+  expect(sent).toHaveLength(1)
+  expect(await ui.find({ type: 'Text', text: /^Non envoyée : / })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('la session du panneau a posé la question : la réponse est son prochain message', async ($, on) => {
+  const { envois, sent } = await lancer($, on, { ...SNAP, moi: { favori: true, id: 'local_a' } })
+  const ui = await $.ui.mount(pane())
+  await ui.press({ key: 'rep-local_a-1' })
+  expect(envois).toEqual([])
+  expect(sent).toEqual(['Non'])
+  await ui.unmount()
+})
+
+test('une PR dont l’accord est requis et pas posé : « OK à poser » dans « À toi », avec le bouton de demande, sans merge', async ($, on) => {
+  const snap = { ...SNAP, prs: [pr(431, 1000, '01/01 10:00', { ci: 'vert', garde: 'ok', okRequis: true })] }
+  await lancer($, on, snap)
+  const ui = await $.ui.mount(pane())
+  expect(await pastille(ui, 'OK à poser')).toBeTruthy()
+  expect(await pastille(ui, 'Prête')).toBeFalsy()
+  expect(await ui.find({ key: 'ok-431' })).toBeTruthy()
+  expect(await ui.find({ key: 'merge-431' })).toBeUndefined()
   await ui.unmount()
 })

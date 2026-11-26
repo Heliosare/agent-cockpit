@@ -19,6 +19,7 @@ const VUE_DEFAUT: Vue = {
   okDemande: {},
   ouverts: [],
   repondu: {},
+  echecs: {},
   replies: [],
 }
 
@@ -68,6 +69,10 @@ Après chaque merge : arrête les serveurs locaux de cette PR et supprime son wo
   lancer: 'Lance la pile locale « {nom} » (port {port}){detail}. Ne pousse rien.',
   valider: `Je valide la revue Plannotator « {type} » de la session « {session} » (port {port}, {cible}).
 C'est mon accord pour cette revue seulement. Si tu n'es pas cette session, transmets-le-lui en citant ces mots, sans rien y ajouter.`,
+  relais: `Ma réponse à la session « {session} » ({id}), que mon panneau n'a pas pu joindre parce qu'elle ne tourne pas en ce moment.
+Sa question : « {question} ».
+Ma réponse, mot pour mot : « {mot} ».
+Transmets-la-lui en citant ces mots, sans rien y ajouter, et dis-moi quand c'est fait.`,
   ok: '{label} #{numero} : je valide la modification des tests verrouillés listés ({fichiers}). Ajoute seulement le label {label} sur #{numero}, pas de merge.',
 }
 
@@ -255,6 +260,8 @@ function etatCourantPr(p: Pr): Etat {
   if (p.conflit) return { nom: 'Conflit', teinte: 'ambre', rang: 7, groupe: 'bloque' }
   // Not known yet to merge cleanly: never offered as ready.
   if (p.calcul) return { nom: 'Vérif…', teinte: 'bleu', rang: 4, groupe: 'cours' }
+  // The person's approval is asked for and not given: theirs to do, whatever the checks say.
+  if (p.okRequis && !p.ownerOk) return { nom: 'OK à poser', teinte: 'orange', rang: 1.8, groupe: 'toi' }
   if (GARDE_KO.includes(p.garde)) return { nom: 'Garde KO', teinte: 'rouge', rang: 6, groupe: 'bloque' }
   if (p.ci === 'rouge') return { nom: 'CI rouge', teinte: 'rouge', rang: 6, groupe: 'bloque' }
   if (p.ci === 'en cours' || p.garde === 'en cours') return { nom: 'En cours', teinte: 'bleu', rang: 4, groupe: 'cours' }
@@ -644,30 +651,62 @@ function recoDe(s: Session, resume?: string): string {
 // An answer that only points at the recommendation says nothing without one.
 const SUIT_LA_RECO = /recommandation|reco\b/i
 
-async function repondre($: EngineInterface, s: Session, mot: string, reco = ''): Promise<void> {
+async function repondre($: EngineInterface, s: Session, mot: string, reco = '', ici = '', modele = CONSIGNES_DEFAUT.relais ?? ''): Promise<void> {
   const question = s.detail ? ` à ta question « ${s.detail} »` : ''
   const precise = reco && SUIT_LA_RECO.test(mot) ? ` (celle-ci : « ${reco} »)` : ''
   const texte = `Réponse de l'utilisateur${question}, donnée par un bouton de son panneau de bord : ${mot}${precise}.`
+  const noter = (echec: string, relayee = false) =>
+    update($, vue, (x: Vue) => {
+      const echecs = { ...(x.echecs ?? {}) }
+      delete echecs[s.id]
+      if (echec) echecs[s.id] = echec
+      return {
+        ...VUE_DEFAUT,
+        ...x,
+        echecs,
+        repondu: echec ? (x.repondu ?? {}) : { ...(x.repondu ?? {}), [s.id]: { mot, activite: s.activite ?? 0, relayee } },
+      }
+    })
   try {
+    // The pane's own session asked: the answer is the person's next prompt there.
+    if (ici && s.id === ici) {
+      await $.prompt.submit({ text: `${mot}${precise}` })
+      await noter('')
+      $.ui.toast(`Réponse envoyée : ${mot}`)
+      return
+    }
     // A session is addressed by its Claude id; the app's own id is tried after it.
+    // Only a session that runs right now can be written to: a refusal, or an
+    // error, of one address is not the end, the next one is tried.
     const adresses = [s.cli, s.id].filter((a): a is string => Boolean(a))
     let livree = false
     for (const sessionId of adresses) {
-      const r = await $.session.send({ to: { sessionId }, text: texte })
-      if (r.isDelivered) {
-        livree = true
-        break
+      try {
+        const r = await $.session.send({ to: { sessionId }, text: texte })
+        if (r.isDelivered) {
+          livree = true
+          break
+        }
+      } catch {
+        // not running: the relay below takes over
       }
     }
-    if (!livree) throw new Error('cette session n’est pas ouverte. Ouvre-la avec ↗ et réponds dedans')
-    await update($, vue, (x: Vue) => ({
-      ...VUE_DEFAUT,
-      ...x,
-      repondu: { ...(x.repondu ?? {}), [s.id]: { mot, activite: s.activite ?? 0 } },
-    }))
-    $.ui.toast(`Réponse envoyée : ${mot}`)
+    if (livree) {
+      await noter('')
+      $.ui.toast(`Réponse envoyée : ${mot}`)
+      return
+    }
+    // It does not run: the answer leaves as the person's own prompt in the
+    // session that shows the pane, which passes it on.
+    await $.prompt.submit({
+      text: remplir(modele, { session: s.titre, id: s.id, question: s.detail || 'sa dernière question', mot: `${mot}${precise}` }),
+    })
+    await noter('', true)
+    $.ui.toast(`Réponse confiée à Claude ici, pour « ${s.titre} » : ${mot}`)
   } catch (err) {
-    $.ui.toast(`Réponse non envoyée : ${err instanceof Error ? err.message : String(err)}`)
+    const raison = err instanceof Error ? err.message : String(err)
+    await noter(raison || 'envoi refusé').catch(() => undefined)
+    $.ui.toast(`Réponse non envoyée : ${raison}`)
   }
 }
 
@@ -677,6 +716,10 @@ function raisonPr(p: Pr): string {
   if (p.brouillon) return 'c’est encore un brouillon'
   if (p.conflit) return `elle est en conflit avec ${p.base}`
   if (p.calcul) return 'GitHub vérifie encore qu’elle se merge sans conflit'
+  if (p.okRequis && !p.ownerOk)
+    return GARDE_KO.includes(p.garde)
+      ? 'la garde est rouge tant que ton accord n’est pas posé'
+      : 'son texte dit que ton accord est requis, et il n’est pas posé'
   if (GARDE_KO.includes(p.garde)) return 'le contrôle exigé avant un merge (la garde) est rouge'
   if (p.ci === 'rouge') return 'au moins un contrôle est rouge'
   if (p.ci === 'en cours' || p.garde === 'en cours') return 'ses contrôles tournent encore'
@@ -873,7 +916,7 @@ export const register: Register = on => {
     // which only asks Claude to put the label after a confirmation.
     const avecOk = !!data.labelOk
     const okDemande = v.okDemande ?? {}
-    const okEnAttente = (p: Pr) => okDemande[p.numero] !== undefined && !p.ownerOk && GARDE_KO.includes(p.garde)
+    const okEnAttente = (p: Pr) => okDemande[p.numero] !== undefined && !p.ownerOk && (GARDE_KO.includes(p.garde) || !!p.okRequis)
     const listeFichiers = (d: DetailGarde) => d.fichiers.map(f => `${f.fichier} (${f.changements})`).join(', ')
     const okTexte = (p: Pr, d: DetailGarde) =>
       remplir(consignes.ok, { label: motOk, numero: p.numero, titre: p.titre, fichiers: listeFichiers(d) || 'voir le contrôle' })
@@ -1085,7 +1128,7 @@ export const register: Register = on => {
 
     const suitePr = (p: Pr): JSX.Element | null => {
       if (etatPr(p).nom === 'Prête') return mergePr(p)
-      if (!avecOk || p.ownerOk || !GARDE_KO.includes(p.garde)) return null
+      if (!avecOk || p.ownerOk || !(GARDE_KO.includes(p.garde) || p.okRequis)) return null
       if (okEnAttente(p)) {
         return (
           <Text size="footnote" color="warning">
@@ -1275,10 +1318,12 @@ export const register: Register = on => {
       if (r && r.activite === (s.activite ?? 0)) {
         return (
           <Text size="footnote" color="success">
-            {`Réponse envoyée : ${r.mot}`}
+            {r.relayee ? `Réponse confiée à Claude ici, qui la transmet : ${r.mot}` : `Réponse envoyée : ${r.mot}`}
           </Text>
         )
       }
+      // A send that failed stays written here, above the answers to press again.
+      const echec = (v.echecs ?? {})[s.id]
       // Its recommendation, in full, right above the answers: « suis ta
       // recommandation » is only offered when there is one to read.
       const f = (fichesPretes ?? {})[s.id]
@@ -1286,6 +1331,11 @@ export const register: Register = on => {
       const mots = (data.reponses ?? REPONSES_DEFAUT).map((mot, i) => ({ mot, i })).filter(m => reco || !SUIT_LA_RECO.test(m.mot))
       return (
         <Box flexDirection="column" rowGap="xs">
+          {echec ? (
+            <Text key={`echec-${s.id}`} size="footnote" color="error">
+              {`Non envoyée : ${echec}. Réessaie, ou ouvre la session avec ↗.`}
+            </Text>
+          ) : null}
           <Text key={`reco-${s.id}`} size="footnote" dimColor={!reco}>
             {reco ? `Sa reco : ${reco}` : 'Sa reco : aucune donnée'}
           </Text>
@@ -1293,7 +1343,7 @@ export const register: Register = on => {
             <Text dimColor size="footnote">
               Répondre :
             </Text>
-            {mots.map(m => puce(`rep-${s.id}-${m.i}`, m.mot, () => repondre($, s, m.mot, reco)))}
+            {mots.map(m => puce(`rep-${s.id}-${m.i}`, m.mot, () => repondre($, s, m.mot, reco, data.moi?.id ?? '', consignes.relais)))}
             {notesAFaire.some(a => a.session === s.id)
               ? null
               : puce(`plus-tard-${s.id}`, '+ À faire', () => ajouterAFaire($, { texte: s.titre, detail: s.detail, session: s.id }))}

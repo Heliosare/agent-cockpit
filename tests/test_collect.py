@@ -47,6 +47,13 @@ class Classement(unittest.TestCase):
         s = self.etat(session("blocked", 5 * collect.JOUR, [pr("MERGED"), pr("MERGED"), pr("CLOSED")]))
         self.assertEqual(s["etat"], "fini")
 
+    def test_ses_pr_sont_mergees_mais_elle_vient_de_poser_une_autre_question(self):
+        s = self.etat(session("blocked", HEURE, [pr("MERGED")]))
+        self.assertEqual(s["etat"], "attend toi")
+        d = session("blocked", HEURE, [pr("MERGED")])
+        d["postTurnSummary"]["needs_action"] = "Je merge #1 ?"
+        self.assertEqual(self.etat(d)["etat"], "fini")
+
     def test_une_pr_encore_ouverte_la_garde_active(self):
         s = self.etat(session("blocked", HEURE, [pr("MERGED"), pr("OPEN")]))
         self.assertEqual(s["etat"], "attend toi")
@@ -243,6 +250,118 @@ class Classement(unittest.TestCase):
             ecrire(demande, retour, fin)
             d["lastActivityAt"] = d["lastTurnEdgeAt"] = maintenant - 4 * collect.JOUR
             self.assertEqual(collect.classer_session(d, maintenant, trouve)["etat"], "fini")
+
+    def test_seul_un_message_de_la_personne_efface_une_question(self):
+        import tempfile, time as t
+        maintenant = t.time() * 1000
+        with tempfile.TemporaryDirectory() as dossier:
+            chemin = os.path.join(dossier, "cli.jsonl")
+            def ecrire(*entrees):
+                open(chemin, "w").write("\n".join(json.dumps(e) for e in entrees) + "\n")
+                os.utime(chemin, (maintenant / 1000 - 3600, maintenant / 1000 - 3600))
+            trouve = lambda cli: [chemin]
+            d = session("completed", 3_600_000, [pr("MERGED")], frais=False, cliSessionId="cli")
+            d["lastActivityAt"] = d["lastTurnEdgeAt"] = maintenant - 3_600_000
+            demande = {"type": "assistant", "message": {"stop_reason": "tool_use", "content": [
+                {"type": "tool_use", "id": "w", "name": "mcp__x__wrap_up", "input": {"recap": "…", "ask": "Option A ou B ?"}}]}}
+            fin = {"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "…"}]}}
+            def recu(texte, origine=None, meta=False):
+                x = {"type": "user", "message": {"content": [{"type": "text", "text": texte}]}}
+                if origine:
+                    x["origin"] = {"kind": origine}
+                if meta:
+                    x["isMeta"] = True
+                return x
+            pas_elle = [
+                recu("Another Claude session sent a message: pour info", "peer", True),
+                recu("<task-notification><task-id>t</task-id></task-notification>", "task-notification"),
+                recu("<system-reminder>The session « x » you started ended its turn</system-reminder>"),
+                recu("<system-reminder>note</system-reminder>", "human"),
+                recu("Base directory for this skill: /x", None, True),
+            ]
+            for x in pas_elle:
+                ecrire(demande, fin, x, fin)
+                r = collect.classer_session(d, maintenant, trouve)
+                self.assertEqual((r["etat"], r["detail"]), ("attend toi", "Option A ou B ?"), x)
+            # Elle a répondu : tapé, pressé un bouton du panneau, ou écrit sans que l'app dise d'où.
+            for x in (recu("B", "human"), recu("The plugin sent: B", "plugin"), recu("B")):
+                ecrire(demande, fin, x, fin)
+                self.assertNotEqual(collect.classer_session(d, maintenant, trouve)["etat"], "attend toi", x)
+
+    def test_pr_mergees_et_question_qui_ne_porte_pas_sur_leur_merge(self):
+        siennes = [{"prNumber": 7}]
+        self.assertTrue(collect.question_encore_ouverte({"needs_action": "choisir A ou B pour l'étape 3"}, siennes))
+        self.assertTrue(collect.question_encore_ouverte({"needs_action": "Je merge #9 ?"}, siennes))
+        self.assertFalse(collect.question_encore_ouverte({"needs_action": "Je merge #7 ?"}, siennes))
+        self.assertFalse(collect.question_encore_ouverte({"status_detail": "en attente du merge"}, siennes))
+
+    def test_des_taches_de_fond_ne_cachent_pas_une_question(self):
+        import tempfile, time as t
+        maintenant = t.time() * 1000
+        with tempfile.TemporaryDirectory() as dossier:
+            chemin = os.path.join(dossier, "cli.jsonl")
+            demande = {"type": "assistant", "message": {"stop_reason": "tool_use", "content": [
+                {"type": "tool_use", "id": "w", "name": "mcp__x__wrap_up", "input": {"recap": "…", "ask": "Option A ou B ?", "blocked": True}}]}}
+            fin = {"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "…"}]}}
+            open(chemin, "w").write(json.dumps(demande) + "\n" + json.dumps(fin) + "\n")
+            trouve = lambda cli: [chemin]
+            d = session("completed", 600_000, [pr("MERGED")], frais=False, cliSessionId="cli")
+            d["lastActivityAt"] = d["lastTurnEdgeAt"] = maintenant - 600_000
+            vraies = collect.taches_de_fond
+            collect.taches_de_fond = lambda chemin, now: 3
+            try:
+                r = collect.classer_session(d, maintenant, trouve)
+                self.assertEqual((r["etat"], r["detail"]), ("attend toi", "Option A ou B ?"))
+                # Sans question, des tâches de fond : elle travaille.
+                open(chemin, "w").write(json.dumps(fin) + "\n")
+                self.assertEqual(collect.classer_session(d, maintenant, trouve)["etat"], "travaille")
+                # Un message pas encore traité après la question : son tour à elle a repris.
+                recu = {"type": "user", "origin": {"kind": "peer"}, "message": {"content": [{"type": "text", "text": "Another Claude session sent a message: fais X"}]}}
+                open(chemin, "w").write("\n".join(json.dumps(e) for e in (demande, fin, recu)) + "\n")
+                self.assertEqual(collect.classer_session(d, maintenant, trouve)["etat"], "travaille")
+            finally:
+                collect.taches_de_fond = vraies
+
+    def test_accord_demande_par_le_texte_d_une_pr(self):
+        oui = [
+            "## Mon-accord\nRequis : nouveau test verrouillé.\n\n## Besoin\nx",
+            "## mon accord\n\n**Requis** (un test change)",
+            "- La garde reste rouge tant que la personne n'a pas posé `mon-accord`.",
+        ]
+        non = [
+            "## Mon-accord\nNon requis : aucun test verrouillé n'est modifié.\n\n## Besoin\nmon-accord en attente ailleurs",
+            "## Besoin\nRequis pour la suite.",
+            "Le label mon-accord est déjà posé, on attend la CI.",
+            "",
+        ]
+        for corps in oui:
+            self.assertTrue(collect.accord_demande(corps, "mon-accord"), corps)
+        for corps in non:
+            self.assertFalse(collect.accord_demande(corps, "mon-accord"), corps)
+        self.assertFalse(collect.accord_demande(oui[0], ""))
+
+    def test_pr_dont_l_accord_est_a_poser(self):
+        def une(numero, corps, labels=(), garde="SUCCESS", brouillon=False):
+            return {"number": numero, "title": "t", "url": "u", "labels": [{"name": l} for l in labels], "isDraft": brouillon,
+                    "statusCheckRollup": [{"name": "Ma garde", "status": "COMPLETED", "conclusion": garde}],
+                    "baseRefName": "dev", "headRefName": "b", "updatedAt": "2026-01-01T10:00:00Z", "mergeable": "MERGEABLE", "body": corps}
+        liste = [
+            une(1, "## Mon-accord\nRequis : test ajouté."),
+            une(2, "## Mon-accord\nNon requis."),
+            une(3, "## Mon-accord\nRequis.", labels=["mon-accord"]),
+            une(4, "rien", garde="FAILURE"),
+            une(5, "## Mon-accord\nRequis.", brouillon=True),
+        ]
+        vrai = collect.run
+        collect.run = lambda argv, timeout=20, cwd=None: (0, json.dumps(liste))
+        try:
+            avec = {p["numero"]: p["okRequis"] for p in collect.prs({"repo": "moi/depot", "garde": "garde", "labelOk": "mon-accord"})}
+            sans = {p["numero"]: p["okRequis"] for p in collect.prs({"repo": "moi/depot", "garde": "garde"})}
+        finally:
+            collect.run = vrai
+        self.assertEqual(avec, {1: True, 2: False, 3: False, 4: True, 5: False})
+        # Sans label réglé, rien n'est demandé.
+        self.assertEqual(set(sans.values()), {False})
 
     def test_ses_pr_encore_ouvertes(self):
         d = session("completed", HEURE, [pr("OPEN"), pr("MERGED")])

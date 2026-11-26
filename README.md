@@ -72,7 +72,7 @@ Au premier lancement, le panneau pose `~/.claude/agent-cockpit/config.json`. Le 
 | `depot` | Le dossier local de ce dépôt, pour compter ses worktrees. |
 | `santeProd` | Une adresse à surveiller. Le panneau dit si elle répond. |
 | `garde` | Un morceau du nom du contrôle qui doit être vert avant un merge. Vide : les autres contrôles décident seuls. |
-| `labelOk` | Le label qui marque une PR approuvée. Il s'écrit sur sa ligne. |
+| `labelOk` | Le label qui marque une PR approuvée. Il s'écrit sur sa ligne. Une PR sans ce label passe dans « À toi » avec l'état « OK à poser » quand sa garde est rouge, ou quand son texte dit que ton accord est requis (une rubrique au nom du label qui commence par « Requis »). |
 | `brancheProd` | La branche de production. Ses PR portent la marque « prod » et ne se cochent qu'à la main, une par une. |
 | `fuseau` | Le fuseau des dates, par exemple `Europe/Paris`. Vide : celui de l'ordinateur. |
 | `joursAncien` | Après combien de jours sans mise à jour une PR bloquée est rangée avec les terminées (3 par défaut). |
@@ -80,12 +80,12 @@ Au premier lancement, le panneau pose `~/.claude/agent-cockpit/config.json`. Le 
 | `rafraichirSecondes`, `prsSecondes` | Le rythme : les sessions et les serveurs toutes les 30 s, GitHub toutes les 90 s. |
 | `taches` | Tes boutons : `court` (le texte du bouton), `libelle` (son nom complet) et `texte` (la consigne envoyée à Claude). |
 | `piles` | Les serveurs locaux à toujours montrer : `nom`, `port`, et soit `lanceur` (son nom dans `~/.claude/launch.json`), soit `dossier` et `commande`. Ceux de `launch.json` qui tournent s'ajoutent tout seuls. |
-| `consignes` | Pour réécrire ce que les boutons demandent à Claude : `tester`, `merger`, `lancer`, `ok` et `valider`. |
+| `consignes` | Pour réécrire ce que les boutons demandent à Claude : `tester`, `merger`, `lancer`, `ok`, `valider` et `relais`. |
 | `suivre` | Des débuts de titre, par exemple `["MVP"]`. Une session dont le titre commence ainsi reste visible une fois terminée, même archivée, dans un groupe « Suivi ». Elle est aussi listée dans son propre panneau. |
 | `epingles` | Des sessions à garder tout en haut du tableau, sous un surnom : `[{ "titre": "début du titre", "nom": "Surnom" }]`. |
 | *(fichier `a-faire.json`)* | À côté des réglages : ta liste « À faire (N) », montrée dans le groupe épinglé. `[{ "id": "t1", "texte": "…", "detail": "…", "pour": "AAAA-MM-JJ", "session": "local_…" }]`. Tu l'alimentes par « + À faire » sous une session qui t'attend, par `/cockpit afaire <texte>`, ou en demandant à Claude d'y écrire ; « ✓ » retire une ligne. |
 | `plannotator` | Les revues Plannotator ouvertes (plan à valider, relecture avant commit, document à annoter) s'affichent dans un groupe « À valider » : la session qui l'a lancée, ce que ça décide, « Ouvrir » et « Je valide ». Son dossier de données est trouvé tout seul ; donne un chemin pour en changer, ou `false` pour couper ce groupe. « Je valide » envoie seulement ta phrase à Claude (`consignes.valider`). |
-| `reponses` | Les réponses proposées sous une session qui t'a posé une question (par défaut : Oui, Non, Suis ta recommandation). Un clic envoie la réponse à cette session. |
+| `reponses` | Les réponses proposées sous une session qui t'a posé une question (par défaut : Oui, Non, Suis ta recommandation). Un clic envoie la réponse à cette session si elle tourne ; sinon elle part, comme ton propre message, dans la session qui affiche le panneau, qui la transmet (`consignes.relais`). Un envoi raté reste écrit en rouge sous la session. |
 | `qct` | Le chemin d'un script de résumé (voir plus bas), ou `false` pour s'en passer. |
 
 Un exemple (voir aussi `config.example.json`) :
@@ -112,7 +112,8 @@ Une consigne est un texte à trous. Le panneau remplit les trous puis envoie le 
 - `tester` : `{numero}`, `{titre}`, `{branche}`.
 - `merger` : `{liste}` (les PR cochées, dans l'ordre) et `{nombre}`.
 - `lancer` : `{nom}`, `{port}` et `{detail}` (comment démarrer la pile).
-- `ok` : `{label}`, `{numero}`, `{titre}` et `{fichiers}` (les tests que la garde signale). C'est la demande du bouton qui apparaît sous une PR dont la garde est rouge, quand `labelOk` est réglé : il demande d'abord confirmation, puis demande à Claude de poser le label, jamais de merger.
+- `relais` : `{session}`, `{id}`, `{question}` et `{mot}`. C'est le message qui part dans la session du panneau quand la session visée ne tourne pas.
+- `ok` : `{label}`, `{numero}`, `{titre}` et `{fichiers}` (les tests que la garde signale). C'est la demande du bouton qui apparaît sous une PR « OK à poser », quand `labelOk` est réglé : il demande d'abord confirmation, puis demande à Claude de poser le label, jamais de merger.
 
 ```json
 {

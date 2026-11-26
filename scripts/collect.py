@@ -145,10 +145,11 @@ def taches_de_fond(chemin, now):
                if i not in finies and i not in refusees and quand and now - quand < 12 * 3600 * 1000)
 
 
-def tour_en_cours(d, now, transcriptions=None):
+def tour_en_cours(d, now, transcriptions=None, fond=True):
     """Pourquoi la session est au milieu d'un tour, ou "" si elle ne l'est pas : sa transcription finit sur
     un appel d'outil sans réponse, ou sur un message auquel Claude n'a pas encore répondu, et a bougé il y a
-    moins de 30 min ; ou des tâches de fond tournent encore.
+    moins de 30 min ; ou des tâches de fond tournent encore (`fond=False` : sans compter celles-ci, pour
+    savoir si son tour à elle est fini).
     (Un long outil ne bouge pas le reste du fichier de la session : seul ce signe le voit.)"""
     cli = d.get("cliSessionId")
     if not cli:
@@ -165,7 +166,7 @@ def tour_en_cours(d, now, transcriptions=None):
         # même si son tour à elle est fini.
         # Un sous-agent écrit encore sa propre transcription (relancé après avoir rendu, par exemple).
         actifs = 0
-        for f in glob.glob(os.path.join(chemin[:-len(".jsonl")], "subagents", "agent-*.jsonl")):
+        for f in (glob.glob(os.path.join(chemin[:-len(".jsonl")], "subagents", "agent-*.jsonl")) if fond else []):
             try:
                 if now - os.path.getmtime(f) * 1000 < 3 * 60 * 1000:
                     actifs += 1
@@ -173,7 +174,7 @@ def tour_en_cours(d, now, transcriptions=None):
                 pass
         if actifs:
             return f"{actifs} sous-agent{'s' if actifs > 1 else ''} au travail en ce moment"
-        n = taches_de_fond(chemin, now)
+        n = taches_de_fond(chemin, now) if fond else 0
         if n > 0:
             return f"{n} tâche{'s' if n > 1 else ''} de fond en cours (sous-agent ou commande)"
         x = dernier_echange(chemin)
@@ -208,10 +209,30 @@ def premier_bouton(entree):
     return str(BOUTONS_APP.get(a.get("action") or "") or a.get("label") or "").strip()
 
 
+# Ce que l'app glisse dans une conversation sans que la personne l'ait écrit.
+INJECTE = ("<system-reminder", "<task-notification", "<side-sessions-event", "<ci-monitor-event", "<cross-session-message",
+           "<local-command", "Another Claude session sent")
+# Qui a envoyé un message, d'après l'app : la personne elle-même, ou un bouton qu'elle a pressé.
+DE_LA_PERSONNE = ("human", "plugin")
+
+
+def message_de_la_personne(ligne, blocs):
+    """Ce message vient-il de la personne ? Pas un retour d'outil, pas un message d'une autre session,
+    pas une notification de tâche, pas un rappel glissé par l'app : rien de cela ne répond à une question."""
+    origine = ligne.get("origin")
+    genre = origine.get("kind") if isinstance(origine, dict) else None
+    if genre and genre not in DE_LA_PERSONNE:
+        return False
+    if not genre and ligne.get("isMeta"):
+        return False
+    textes = [str(b.get("text") or "").strip() for b in blocs if isinstance(b, dict) and b.get("type") == "text"]
+    return any(x and not x.startswith(INJECTE) for x in textes)
+
+
 def derniere_demande(d, transcriptions=None, octets=1048576):
     """La question que la session a laissée à la personne à la fin de son dernier tour (son dernier
     « wrap_up » avec une question ou marqué bloquant), ou "" : s'il n'y en a pas, ou si un message est
-    arrivé depuis. Lu dans la fin de la transcription, pour quand le résumé de l'app n'est plus à jour.
+    arrivé de la personne depuis. Lu dans la fin de la transcription, pour quand le résumé de l'app n'est plus à jour.
     Rend (question, recommandation) : la recommandation est le premier bouton proposé avec la question,
     celui que la session met en avant, ou ""."""
     cli = d.get("cliSessionId")
@@ -237,8 +258,8 @@ def derniere_demande(d, transcriptions=None, octets=1048576):
             c = (x.get("message") or {}).get("content")
             if x.get("type") == "user":
                 blocs = c if isinstance(c, list) else [{"type": "text", "text": c or ""}]
-                # Un vrai message (pas un retour d'outil) après la question : elle n'attend plus.
-                if any(isinstance(b, dict) and b.get("type") == "text" and str(b.get("text") or "").strip() for b in blocs):
+                # Un message de la personne après la question : elle n'attend plus.
+                if message_de_la_personne(x, blocs):
                     return "", ""
             elif x.get("type") == "assistant" and isinstance(c, list):
                 for b in c:
@@ -248,6 +269,19 @@ def derniere_demande(d, transcriptions=None, octets=1048576):
                             return str(e.get("ask") or e.get("recap") or "elle attend ta réponse"), premier_bouton(e)
                         return "", ""
     return "", ""
+
+
+PARLE_DE_MERGE = re.compile(r"merg|fusion", re.I)
+
+
+def question_encore_ouverte(resume, propres):
+    """Une session dont les PR sont toutes mergées ou fermées attend-elle encore une réponse ? Oui, sauf
+    si sa question n'était que le merge de ces PR-là : celle-ci est réglée."""
+    texte = str(resume.get("needs_action") or resume.get("status_detail") or "")
+    if not PARLE_DE_MERGE.search(texte):
+        return True
+    siennes = {str(p.get("prNumber")) for p in propres}
+    return any(n not in siennes for n in re.findall(r"#(\d+)", texte))
 
 
 def classer_session(d, now, transcriptions=None):
@@ -279,11 +313,15 @@ def classer_session(d, now, transcriptions=None):
     # Son dernier tour s'est fini sur une question à la personne, il y a moins de trois jours : elle
     # attend, même si le résumé de l'app n'est plus à jour et même si ses PR sont mergées.
     demande, reco = "", ""
-    if etat != "travaille" and act and now - act < 3 * JOUR:
+    # Des tâches de fond qui tournent ne cachent pas une question : seul son propre tour en cours le fait.
+    actif = act > edge + 1500 and now - act < 15 * 60 * 1000
+    tour_fini = etat != "travaille" or (not actif and not tour_en_cours(d, now, transcriptions, fond=False))
+    if tour_fini and act and now - act < 3 * JOUR:
         demande, reco = derniere_demande(d, transcriptions)
     if demande:
         etat, raison = "attend toi", f"son dernier tour s'est fini sur une question pour toi{depuis}"
-    elif livree and etat in ("attend toi", "à relire", "inactif"):
+    elif livree and etat in ("attend toi", "à relire", "inactif") and not (
+            cat == "blocked" and act and now - act < 3 * JOUR and question_encore_ouverte(s, propres)):
         etat, raison = "fini", "ses PR sont toutes mergées ou fermées"
     return {
         "id": d.get("sessionId"),
@@ -675,6 +713,31 @@ def localhost(cfg, ecoute):
     return piles, autres
 
 
+GARDE_ROUGE = ("failure", "cancelled", "timed_out", "error", "action_required", "startup_failure")
+DEMANDE_ACCORD = re.compile(r"^\W*(requis|required|needed|nécessaire|obligatoire|à poser|oui|yes)\b", re.I)
+ACCORD_ATTENDU = re.compile(r"(tant qu|until|en attente|waiting|attend)", re.I)
+PAS_D_ACCORD = re.compile(r"(non requis|pas requis|not required|not needed|pas nécessaire|inutile|déjà posé)", re.I)
+
+
+def accord_demande(corps, label):
+    """Le texte d'une PR dit-il que l'accord de la personne (son label) est requis ? Oui si la rubrique
+    au nom du label commence par « Requis », ou si une ligne qui cite le label dit qu'on l'attend
+    (« tant que … pas posé »). « Non requis » : non."""
+    if not label or not corps:
+        return False
+    nom = re.escape(label).replace(r"\-", r"[-\s_]?")
+    rubrique = re.search(rf"^#+\s*{nom}\b[^\n]*\n+([^\n#][^\n]*)", corps, re.I | re.M)
+    if rubrique:
+        debut = rubrique.group(1).strip()
+        return bool(DEMANDE_ACCORD.search(debut)) and not PAS_D_ACCORD.search(debut)
+    for ligne in corps.splitlines():
+        if ligne.lstrip().startswith("#") or not re.search(nom, ligne, re.I):
+            continue
+        if ACCORD_ATTENDU.search(ligne) and not PAS_D_ACCORD.search(ligne):
+            return True
+    return False
+
+
 def prs(cfg, jours_ancien=3):
     """Les PR ouvertes du dépôt réglé (« repo »). Sans dépôt réglé : aucune. `None` : GitHub n'a pas répondu."""
     repo = str(cfg.get("repo") or "").strip()
@@ -688,7 +751,7 @@ def prs(cfg, jours_ancien=3):
     label_ok = str(cfg.get("labelOk") or "").strip()
     branche_prod = str(cfg.get("brancheProd") or "").strip()
     code, txt = run(["gh", "pr", "list", "--repo", repo, "--state", "open",
-                     "--limit", "30", "--json", "number,title,url,labels,isDraft,statusCheckRollup,baseRefName,headRefName,updatedAt,mergeable"], timeout=40)
+                     "--limit", "30", "--json", "number,title,url,labels,isDraft,statusCheckRollup,baseRefName,headRefName,updatedAt,mergeable,body"], timeout=40)
     if code != 0:
         return None
     out = []
@@ -709,11 +772,15 @@ def prs(cfg, jours_ancien=3):
             if garde_nom and garde_nom in nom.lower():
                 garde = "en cours" if statut and statut != "COMPLETED" else ("ok" if concl == "SUCCESS" else concl.lower() or "?")
         ci = "rouge" if echec else ("en cours" if cours else ("vert" if checks else "aucune"))
+        a_le_label = bool(label_ok) and any(l.get("name") == label_ok for l in p.get("labels", []))
         out.append({
             "numero": p["number"], "titre": p["title"][:90], "url": p["url"],
             "garde": (garde or "absente") if garde_nom else "non demandée",
             "ci": ci, "brouillon": p.get("isDraft", False),
-            "ownerOk": bool(label_ok) and any(l.get("name") == label_ok for l in p.get("labels", [])),
+            "ownerOk": a_le_label,
+            # L'accord de la personne est demandé (par le texte de la PR, ou par une garde rouge) et pas posé.
+            "okRequis": bool(label_ok) and not a_le_label and not p.get("isDraft", False)
+                        and (garde in GARDE_ROUGE or accord_demande(p.get("body") or "", label_ok)),
             "base": p.get("baseRefName"),
             "prod": bool(branche_prod) and p.get("baseRefName") == branche_prod,
             "branche": p.get("headRefName"),
