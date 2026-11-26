@@ -614,7 +614,8 @@ async function merger($: EngineInterface, choix: Pr[], modele: string): Promise<
   const etats = await etatsPr($, choix.map(p => p.numero))
   const faites = choix.filter(p => ['MERGED', 'CLOSED'].includes(etats[String(p.numero)] ?? ''))
   const conflits = choix.filter(p => etats[String(p.numero)] === 'CONFLIT')
-  const reste = choix.filter(p => !faites.includes(p) && !conflits.includes(p))
+  const sansAccord = choix.filter(p => p.okRequis && !p.ownerOk && !faites.includes(p) && !conflits.includes(p))
+  const reste = choix.filter(p => !faites.includes(p) && !conflits.includes(p) && !sansAccord.includes(p))
   const maintenant = await $.clock.now()
   await update($, vue, (x: Vue) => {
     const enMerge = { ...(x.enMerge ?? {}) }
@@ -625,6 +626,7 @@ async function merger($: EngineInterface, choix: Pr[], modele: string): Promise<
   const deja = [
     faites.length > 0 ? `déjà mergée${faites.length > 1 ? 's' : ''} ou fermée${faites.length > 1 ? 's' : ''} : ${faites.map(p => `#${p.numero}`).join(', ')}` : '',
     conflits.length > 0 ? `en conflit, à résoudre d’abord : ${conflits.map(p => `#${p.numero}`).join(', ')}` : '',
+    sansAccord.length > 0 ? `ton accord à poser d’abord : ${sansAccord.map(p => `#${p.numero}`).join(', ')}` : '',
   ]
     .filter(Boolean)
     .join(' ; ')
@@ -659,20 +661,24 @@ async function repondre($: EngineInterface, s: Session, mot: string, reco = '', 
     update($, vue, (x: Vue) => {
       const echecs = { ...(x.echecs ?? {}) }
       delete echecs[s.id]
-      if (echec) echecs[s.id] = echec
-      return {
-        ...VUE_DEFAUT,
-        ...x,
-        echecs,
-        repondu: echec ? (x.repondu ?? {}) : { ...(x.repondu ?? {}), [s.id]: { mot, activite: s.activite ?? 0, relayee } },
-      }
+      if (echec) echecs[s.id] = { raison: echec, activite: s.activite ?? 0 }
+      // A refusal that comes after the row was marked as sent takes that mark back.
+      const repondu = { ...(x.repondu ?? {}) }
+      if (echec) delete repondu[s.id]
+      else repondu[s.id] = { mot, activite: s.activite ?? 0, relayee }
+      return { ...VUE_DEFAUT, ...x, echecs, repondu }
     })
+  const rate = (err: unknown): void => {
+    const raison = err instanceof Error ? err.message : String(err)
+    void noter(raison || 'envoi refusé').catch(() => undefined)
+    $.ui.toast(`Réponse non envoyée : ${raison}`)
+  }
   try {
     // The pane's own session asked: the answer is the person's next prompt there.
     if (ici && s.id === ici) {
-      await $.prompt.submit({ text: `${mot}${precise}` })
       await noter('')
       $.ui.toast(`Réponse envoyée : ${mot}`)
+      void $.prompt.submit({ text: `${mot}${precise}` }).catch(rate)
       return
     }
     // A session is addressed by its Claude id; the app's own id is tried after it.
@@ -698,15 +704,14 @@ async function repondre($: EngineInterface, s: Session, mot: string, reco = '', 
     }
     // It does not run: the answer leaves as the person's own prompt in the
     // session that shows the pane, which passes it on.
-    await $.prompt.submit({
-      text: remplir(modele, { session: s.titre, id: s.id, question: s.detail || 'sa dernière question', mot: `${mot}${precise}` }),
-    })
+    // (A prompt of the pane runs once its session is idle: its end is not waited for.)
     await noter('', true)
     $.ui.toast(`Réponse confiée à Claude ici, pour « ${s.titre} » : ${mot}`)
+    void $.prompt
+      .submit({ text: remplir(modele, { session: s.titre, id: s.id, question: s.detail || 'sa dernière question', mot: `${mot}${precise}` }) })
+      .catch(rate)
   } catch (err) {
-    const raison = err instanceof Error ? err.message : String(err)
-    await noter(raison || 'envoi refusé').catch(() => undefined)
-    $.ui.toast(`Réponse non envoyée : ${raison}`)
+    rate(err)
   }
 }
 
@@ -1323,7 +1328,8 @@ export const register: Register = on => {
         )
       }
       // A send that failed stays written here, above the answers to press again.
-      const echec = (v.echecs ?? {})[s.id]
+      const rate = (v.echecs ?? {})[s.id]
+      const echec = rate && rate.activite === (s.activite ?? 0) ? rate.raison : ''
       // Its recommendation, in full, right above the answers: « suis ta
       // recommandation » is only offered when there is one to read.
       const f = (fichesPretes ?? {})[s.id]

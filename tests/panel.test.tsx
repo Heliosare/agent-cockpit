@@ -1450,13 +1450,17 @@ test('une réponse que rien n’a pu envoyer reste signalée en rouge, et les bo
   promptRefuse = true
   const ui = await $.ui.mount(pane())
   await ui.press({ key: 'rep-local_a-0' })
+  // Le refus arrive après coup : la ligne « confiée à Claude » laisse place au rouge.
+  await new Promise<void>(r => setTimeout(() => r(), 30))
   expect(sent).toEqual([])
   expect(toasts.at(-1)).toContain('Réponse non envoyée : ')
+  expect(await ui.find({ type: 'Text', text: /^Réponse confiée/ })).toBeUndefined()
   expect(await ui.find({ type: 'Text', text: /^Non envoyée : .+ Réessaie, ou ouvre la session avec ↗\.$/ })).toBeTruthy()
   expect(await ui.find({ key: 'rep-local_a-0' })).toBeTruthy()
   // Un nouvel essai qui passe efface la ligne rouge.
   promptRefuse = false
   await ui.press({ key: 'rep-local_a-0' })
+  await new Promise<void>(r => setTimeout(() => r(), 30))
   expect(sent).toHaveLength(1)
   expect(await ui.find({ type: 'Text', text: /^Non envoyée : / })).toBeUndefined()
   await ui.unmount()
@@ -1468,6 +1472,23 @@ test('la session du panneau a posé la question : la réponse est son prochain m
   await ui.press({ key: 'rep-local_a-1' })
   expect(envois).toEqual([])
   expect(sent).toEqual(['Non'])
+  await ui.unmount()
+})
+
+test('une PR cochée dont l’accord n’est pas posé ne part pas dans un merge groupé', async ($, on) => {
+  const snap = { ...SNAP, prs: [pr(431, 1000, '01/01 10:00', { okRequis: true }), pr(432, 1000, '01/01 10:00')] }
+  const { sent, toasts } = await lancer($, on, snap)
+  etatsGitHub = { 431: 'OPEN', 432: 'OPEN' }
+  const ui = await $.ui.mount(pane())
+  await ui.press({ key: 'coche-431' })
+  await ui.press({ key: 'coche-432' })
+  await ui.press({ key: 'merger' })
+  const confirmer = await ui.find({ key: 'merger-confirmer' })
+  if (confirmer) await ui.press({ key: 'merger-confirmer' })
+  expect(sent).toHaveLength(1)
+  expect(sent[0]).toContain('#432')
+  expect(sent[0]).not.toContain('#431')
+  expect(toasts.at(-1)).toContain('ton accord à poser d’abord : #431')
   await ui.unmount()
 })
 

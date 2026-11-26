@@ -159,7 +159,7 @@ export type Vue = {
   /** Les sessions auxquelles une réponse a été envoyée depuis le panneau : le mot envoyé, et l'activité de la session à ce moment. */
   repondu: Record<string, { mot: string; activite: number; relayee?: boolean }>
   /** A reply that could not be sent, by session: why. */
-  echecs?: Record<string, string>
+  echecs?: Record<string, { raison: string; activite: number }>
   /** Les groupes repliés : seule leur bande reste. */
   replies: string[]
   /** Les sessions dont le résumé préparé d'avance est affiché sous la ligne. */
