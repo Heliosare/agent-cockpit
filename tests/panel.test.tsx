@@ -1508,3 +1508,45 @@ test('une PR dont l’accord est requis et pas posé : « OK à poser » dans «
   expect(await ui.find({ key: 'merge-431' })).toBeUndefined()
   await ui.unmount()
 })
+
+test('une PR en conflit : « En conflit avec dev », « Résoudre le conflit » part à sa session, sinon à celle du panneau, et aucun merge', async ($, on) => {
+  const auteurs = { '429': { id: 'local_z', cli: 'cli-z', activite: 1 } }
+  const { envois, sent, toasts } = await lancer($, on, { ...SNAP, prs: [...SNAP.prs, pr(777, 50, '17/11 10:00', { brouillon: true, conflit: true })], auteurs })
+  const ui = await $.ui.mount(pane())
+  const textes = async () => (await ui.findAll({ type: 'Text' })).map((c: { text: string }) => c.text.replace(/\s/g, ' ').trim())
+  expect(await textes()).toContain('En conflit avec dev')
+  // Pas de bouton de merge sous une PR en conflit.
+  expect(await ui.find({ key: 'merge-429' })).toBeUndefined()
+
+  // Sa session tourne : la demande lui part directement, rien dans la session du panneau.
+  await ui.press({ key: 'conflit-429' })
+  expect(envois).toHaveLength(1)
+  expect(JSON.stringify(envois[0]?.to)).toContain('cli-z')
+  expect(envois[0]?.text).toMatch(/PR #429 .*agents\/pr-429.* est en conflit avec dev\.\nMets la branche à jour avec dev, résous les conflits, relance les tests et les contrôles de la PR, puis pousse la branche\.\nPas de merge\./)
+  expect(sent).toEqual([])
+  expect(toasts.at(-1)).toBe('Envoyé à la session de la PR #429 : résoudre le conflit')
+  // Demandé : le bouton laisse place à la mention, le conflit reste écrit.
+  expect(await ui.find({ key: 'conflit-429' })).toBeUndefined()
+  expect(await textes()).toContain('· résolution demandée')
+
+  // Un brouillon en conflit a la même ligne.
+  expect(await ui.find({ key: 'conflit-777' })).toBeTruthy()
+
+  // Une PR sans session connue (407, vers prod) : la demande part dans la session du panneau.
+  await ui.press({ key: 'conflit-407' })
+  expect(envois).toHaveLength(1)
+  expect(sent.at(-1)).toMatch(/^La PR #407 .* est en conflit avec prod\.[\s\S]*Pas de merge\.$/)
+  await ui.unmount()
+})
+
+test('« Résoudre le conflit » : sa session ne tourne pas, la demande part dans la session du panneau, qui le sait', async ($, on) => {
+  const auteurs = { '429': { id: 'local_z', cli: 'cli-z', activite: 1 } }
+  const { envois, sent, toasts } = await lancer($, on, { ...SNAP, auteurs })
+  joignable = 'non'
+  const ui = await $.ui.mount(pane())
+  await ui.press({ key: 'conflit-429' })
+  expect(envois).toHaveLength(2)
+  expect(sent.at(-1)).toContain('Pas de merge.\nLa session qui a ouvert cette PR (local_z) ne tourne pas en ce moment : confie-le-lui, ou fais-le ici.')
+  expect(toasts.at(-1)).toBe('Envoyé à Claude ici : résoudre le conflit de #429')
+  await ui.unmount()
+})

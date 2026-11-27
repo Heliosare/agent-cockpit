@@ -17,6 +17,7 @@ const VUE_DEFAUT: Vue = {
   pilesArretees: false,
   confirmeOk: null,
   okDemande: {},
+  conflitDemande: {},
   ouverts: [],
   repondu: {},
   echecs: {},
@@ -73,6 +74,9 @@ C'est mon accord pour cette revue seulement. Si tu n'es pas cette session, trans
 Sa question : « {question} ».
 Ma réponse, mot pour mot : « {mot} ».
 Transmets-la-lui en citant ces mots, sans rien y ajouter, et dis-moi quand c'est fait.`,
+  conflit: `La PR #{numero} (« {titre} », branche {branche}) est en conflit avec {base}.
+Mets la branche à jour avec {base}, résous les conflits, relance les tests et les contrôles de la PR, puis pousse la branche.
+Pas de merge.`,
   ok: '{label} #{numero} : je valide la modification des tests verrouillés listés ({fichiers}). Ajoute seulement le label {label} sur #{numero}, pas de merge.',
 }
 
@@ -795,6 +799,50 @@ function echeance(pour: string | undefined, maintenant: number): { texte: string
 
 // The one way a button reaches Claude: it sends the instruction as a prompt.
 // Nothing here merges, pushes or starts a server by itself.
+// « Résoudre le conflit »: the request goes to the session that opened the PR
+// when it runs; otherwise to the session that shows the pane, as the person's
+// own prompt. The button itself touches no branch.
+async function resoudre(
+  $: EngineInterface,
+  p: Pr,
+  auteur: { id: string; cli: string } | undefined,
+  ici: string,
+  modele: string,
+): Promise<void> {
+  const texte = remplir(modele, { numero: p.numero, titre: p.titre, branche: p.branche ?? '', base: p.base })
+  const maintenant = await $.clock.now()
+  await update($, vue, (x: Vue) => ({
+    ...VUE_DEFAUT,
+    ...x,
+    conflitDemande: { ...(x.conflitDemande ?? {}), [p.numero]: maintenant },
+  }))
+  const rate = (err: unknown): void => {
+    const raison = err instanceof Error ? err.message : String(err)
+    void update($, vue, (x: Vue) => {
+      const conflitDemande = { ...(x.conflitDemande ?? {}) }
+      delete conflitDemande[p.numero]
+      return { ...VUE_DEFAUT, ...x, conflitDemande }
+    }).catch(() => undefined)
+    $.ui.toast(`Demande non envoyée : ${raison || 'envoi refusé'}`)
+  }
+  if (auteur && auteur.id !== ici) {
+    for (const sessionId of [auteur.cli, auteur.id].filter(Boolean)) {
+      try {
+        const r = await $.session.send({ to: { sessionId }, text: `Demande de l'utilisateur, par un bouton de son panneau de bord. ${texte}` })
+        if (r.isDelivered) {
+          $.ui.toast(`Envoyé à la session de la PR #${p.numero} : résoudre le conflit`)
+          return
+        }
+      } catch {
+        // not running: the pane's session takes it
+      }
+    }
+  }
+  const suite = auteur && auteur.id !== ici ? `\nLa session qui a ouvert cette PR (${auteur.id}) ne tourne pas en ce moment : confie-le-lui, ou fais-le ici.` : ''
+  $.ui.toast(`Envoyé à Claude ici : résoudre le conflit de #${p.numero}`)
+  void $.prompt.submit({ text: texte + suite }).catch(rate)
+}
+
 async function envoyer($: EngineInterface, texte: string, libelle: string): Promise<void> {
   await update($, vue, (v: Vue) => ({ ...VUE_DEFAUT, ...v, dernierEnvoi: `Envoyé : ${libelle}` }))
   $.ui.toast(`Envoyé à Claude : ${libelle}`)
@@ -1139,8 +1187,7 @@ export const register: Register = on => {
       )
     }
 
-    const suitePr = (p: Pr): JSX.Element | null => {
-      if (etatPr(p).nom === 'Prête') return mergePr(p)
+    const suiteAccord = (p: Pr): JSX.Element | null => {
       if (!avecOk || p.ownerOk || !(GARDE_KO.includes(p.garde) || p.okRequis)) return null
       if (okEnAttente(p)) {
         return (
@@ -1188,6 +1235,35 @@ export const register: Register = on => {
           </Box>
         </Box>
       )
+    }
+
+    const suitePr = (p: Pr): JSX.Element | null => {
+      if (etatPr(p).nom === 'Prête') return mergePr(p)
+      // In conflict: said in full, with the one thing to do about it. No merge is offered.
+      // A draft in conflict too: its state says « Brouillon », this line says the rest.
+      if (p.conflit && !p.enMerge) {
+        const demande = (v.conflitDemande ?? {})[p.numero]
+        const enAttente = demande !== undefined && maintenantVue - demande < 30 * 60_000
+        const accord = suiteAccord(p)
+        return (
+          <Box flexDirection="column">
+          <Box flexDirection="row" alignItems="center" gap={1}>
+            <Text size="footnote" color="warning">{`En conflit avec ${p.base}`}</Text>
+            {enAttente ? (
+              <Text size="footnote" dimColor>
+                · résolution demandée
+              </Text>
+            ) : (
+              puce(`conflit-${p.numero}`, 'Résoudre le conflit', () =>
+                resoudre($, p, (data.auteurs ?? {})[String(p.numero)], data.moi?.id ?? '', consignes.conflit ?? CONSIGNES_DEFAUT.conflit),
+              )
+            )}
+          </Box>
+          {accord}
+          </Box>
+        )
+      }
+      return suiteAccord(p)
     }
 
     // Under a PR: the summary of the session that opened it, made in advance

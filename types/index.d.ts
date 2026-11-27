@@ -125,7 +125,7 @@ export type Snapshot = {
 }
 
 /** Ce qu'un bouton demande à Claude : un texte à trous, voir CONSIGNES_DEFAUT. */
-export type Consignes = { tester?: string; merger?: string; lancer?: string; ok?: string; valider?: string; relais?: string }
+export type Consignes = { tester?: string; merger?: string; lancer?: string; ok?: string; valider?: string; relais?: string; conflit?: string }
 
 /** Ce que la garde reproche à une PR : les fichiers de tests touchés, et combien de changements dans chacun. */
 export type DetailGarde = { etat: 'en cours' | 'pret' | 'echec'; fichiers: { fichier: string; changements: number }[] }
@@ -154,6 +154,8 @@ export type Vue = {
   confirmeOk: { numero: number; detail: DetailGarde } | null
   /** Les PR dont l'approbation a été demandée à Claude, avec l'heure de la demande (ms). */
   okDemande: Record<number, number>
+  /** Les PR dont la résolution du conflit vient d'être demandée, avec l'heure. */
+  conflitDemande?: Record<number, number>
   /** Les piles arrêtées sont dépliées sous « Localhost ». */
   pilesArretees: boolean
   /** Les sessions auxquelles une réponse a été envoyée depuis le panneau : le mot envoyé, et l'activité de la session à ce moment. */

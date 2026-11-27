@@ -80,7 +80,7 @@ Au premier lancement, le panneau pose `~/.claude/agent-cockpit/config.json`. Le 
 | `rafraichirSecondes`, `prsSecondes` | Le rythme : les sessions et les serveurs toutes les 30 s, GitHub toutes les 90 s. |
 | `taches` | Tes boutons : `court` (le texte du bouton), `libelle` (son nom complet) et `texte` (la consigne envoyée à Claude). |
 | `piles` | Les serveurs locaux à toujours montrer : `nom`, `port`, et soit `lanceur` (son nom dans `~/.claude/launch.json`), soit `dossier` et `commande`. Ceux de `launch.json` qui tournent s'ajoutent tout seuls. |
-| `consignes` | Pour réécrire ce que les boutons demandent à Claude : `tester`, `merger`, `lancer`, `ok`, `valider` et `relais`. |
+| `consignes` | Pour réécrire ce que les boutons demandent à Claude : `tester`, `merger`, `lancer`, `ok`, `valider`, `relais` et `conflit`. |
 | `suivre` | Des débuts de titre, par exemple `["MVP"]`. Une session dont le titre commence ainsi reste visible une fois terminée, même archivée, dans un groupe « Suivi ». Elle est aussi listée dans son propre panneau. |
 | `epingles` | Des sessions à garder tout en haut du tableau, sous un surnom : `[{ "titre": "début du titre", "nom": "Surnom" }]`. |
 | *(fichier `a-faire.json`)* | À côté des réglages : ta liste « À faire (N) », montrée dans le groupe épinglé. `[{ "id": "t1", "texte": "…", "detail": "…", "pour": "AAAA-MM-JJ", "session": "local_…" }]`. Tu l'alimentes par « + À faire » sous une session qui t'attend, par `/cockpit afaire <texte>`, ou en demandant à Claude d'y écrire ; « ✓ » retire une ligne. |
@@ -112,6 +112,7 @@ Une consigne est un texte à trous. Le panneau remplit les trous puis envoie le 
 - `tester` : `{numero}`, `{titre}`, `{branche}`.
 - `merger` : `{liste}` (les PR cochées, dans l'ordre) et `{nombre}`.
 - `lancer` : `{nom}`, `{port}` et `{detail}` (comment démarrer la pile).
+- `conflit` : `{numero}`, `{titre}`, `{branche}` et `{base}`. Sous une PR en conflit, « Résoudre le conflit » l'envoie à la session qui a ouvert la PR si elle tourne, sinon à la session du panneau. Aucun merge n'est proposé tant que le conflit est là.
 - `relais` : `{session}`, `{id}`, `{question}` et `{mot}`. C'est le message qui part dans la session du panneau quand la session visée ne tourne pas.
 - `ok` : `{label}`, `{numero}`, `{titre}` et `{fichiers}` (les tests que la garde signale). C'est la demande du bouton qui apparaît sous une PR « OK à poser », quand `labelOk` est réglé : il demande d'abord confirmation, puis demande à Claude de poser le label, jamais de merger.
 
