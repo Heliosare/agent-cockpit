@@ -224,7 +224,12 @@ const PARLE_DE_MERGE = /merg|fusion/i
 function attendSaPr(s: Session): boolean {
   if (!s.prsOuvertes?.length) return false
   if (s.etat === 'fini') return s.vu === false
-  return s.etat === 'attend toi' && PARLE_DE_MERGE.test(`${s.detail} ${s.reco ?? ''}`)
+  const texte = `${s.detail} ${s.reco ?? ''}`
+  if (s.etat !== 'attend toi' || !PARLE_DE_MERGE.test(texte)) return false
+  // It names another PR than its own open ones (merged since, or someone
+  // else's): the question is wider than « merge my PR », it stays in sight.
+  const citees = [...texte.matchAll(/#(\d+)/g)].map(m => Number(m[1]))
+  return citees.every(n => (s.prsOuvertes ?? []).includes(n))
 }
 function raisonSession(s: Session): string {
   if (!attendSaPr(s)) return s.raison ?? ''
@@ -492,12 +497,15 @@ function resumeRate(texte: string): string {
   return ligne ? ligne.trim().replace(/^\(qct :\s*/, '').replace(/\)$/, '').slice(0, 160) : ''
 }
 
-// Sessions whose summary is made in advance: those that wait for the person,
-// and those that are finished (a look back at what they did), for three days.
+// Sessions whose summary is made in advance: every one whose turn is over,
+// wherever its row shows (« À toi », followed, finished today, waiting for its
+// PR), for three days once it no longer waits for the person. Only a session
+// still at work keeps its last summary until its turn ends.
 const TROIS_JOURS = 3 * 86_400_000
 function resumeAvance(s: Session, maintenant: number): boolean {
-  const g = etatSession(s).groupe
-  return g === 'toi' || (g === 'fini' && !!s.activite && maintenant - s.activite < TROIS_JOURS)
+  if (s.etat === 'travaille') return false
+  if (etatSession(s).groupe === 'toi') return true
+  return !!s.activite && maintenant - s.activite < TROIS_JOURS
 }
 
 async function preparerResumes($: EngineInterface, data: Snapshot): Promise<void> {

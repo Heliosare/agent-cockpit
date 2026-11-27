@@ -1196,14 +1196,20 @@ test('une session qui n\'attend que le merge de sa PR n\'est pas une tâche de p
       session('local_s', 'Déjà mergée', 'fini', 390, '17/11 15:59', { vu: false, livree: true, minutes: 30 }),
       // Elle pose une autre question : elle attend vraiment.
       session('local_r', 'Vraie question', 'attend toi', 420, '17/11 16:02', { detail: 'quel texte veux-tu ?', prsOuvertes: [614] }),
+      // Elle parle de merge, mais d'une autre PR que la sienne, et d'un choix : elle attend vraiment.
+      session('local_t', 'Deux sujets', 'attend toi', 430, '17/11 16:03', { detail: 'OK pour merger #700 ; pour #614, choisir un plan', prsOuvertes: [614] }),
     ],
   }
-  await lancer($, on, snap)
+  const { ran } = await lancer($, on, snap)
   const ui = await $.ui.mount(pane())
   expect(await pastille(ui, 'À vérifier')).toBeFalsy()
+  // Leur résumé est refait après chaque tour, même rangées « Attend PR » ou « Terminé depuis peu ».
+  const resumees = ran.filter(a => a[0] === '/bin/zsh').map(a => a.at(-1))
+  for (const cli of ['cli-p', 'cli-q', 'cli-s', 'cli-r', 'cli-t']) expect(resumees).toContain(cli)
   // Pas de boutons de réponse sous celle qui n'attend que le merge, mais sous la vraie question oui.
   expect(await ui.find({ key: 'rep-local_q-0' })).toBeUndefined()
   expect(await ui.find({ key: 'rep-local_r-0' })).toBeTruthy()
+  expect(await ui.find({ key: 'rep-local_t-0' })).toBeTruthy()
   const cartes = (await ui.findAll({ type: 'Text' })).map((c: { text: string }) => c.text.replace(/\s/g, ' ').trim())
   expect(cartes.filter((c: string) => c.includes('sa PR #614 attend ton merge')).length).toBe(2)
   await ui.unmount()
