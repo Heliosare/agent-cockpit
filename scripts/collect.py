@@ -229,12 +229,15 @@ def message_de_la_personne(ligne, blocs):
     return any(x and not x.startswith(INJECTE) for x in textes)
 
 
-def derniere_demande(d, transcriptions=None, octets=1048576):
+def derniere_demande(d, transcriptions=None, octets=1048576, encore=True):
     """La question que la session a laissée à la personne à la fin de son dernier tour (son dernier
     « wrap_up » avec une question ou marqué bloquant), ou "" : s'il n'y en a pas, ou si un message est
     arrivé de la personne depuis. Lu dans la fin de la transcription, pour quand le résumé de l'app n'est plus à jour.
     Rend (question, recommandation) : la recommandation est le premier bouton proposé avec la question,
-    celui que la session met en avant, ou ""."""
+    celui que la session met en avant, ou "".
+    `encore` : le résumé de l'app dit-il qu'elle attend toujours ? Sinon, une session qui a reparlé
+    depuis sa question (un tour de plus, après un message qui n'est pas de la personne) sans la
+    reposer ne l'attend plus : elle a dit autre chose depuis."""
     cli = d.get("cliSessionId")
     if not cli:
         return "", ""
@@ -248,8 +251,11 @@ def derniere_demande(d, transcriptions=None, octets=1048576):
                 lignes = f.read().decode("utf-8", "replace").splitlines()
         except Exception:
             continue
+        # En remontant : la session a-t-elle écrit quelque chose, puis a-t-elle reparlé après
+        # un message reçu (d'une autre session, d'une tâche) depuis sa question ?
+        texte_vu, reparle = False, False
         for ligne in reversed(lignes):
-            if '"user"' not in ligne and "wrap_up" not in ligne:
+            if '"user"' not in ligne and '"assistant"' not in ligne:
                 continue
             try:
                 x = json.loads(ligne)
@@ -261,13 +267,19 @@ def derniere_demande(d, transcriptions=None, octets=1048576):
                 # Un message de la personne après la question : elle n'attend plus.
                 if message_de_la_personne(x, blocs):
                     return "", ""
+                if texte_vu and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocs):
+                    reparle = True
             elif x.get("type") == "assistant" and isinstance(c, list):
                 for b in c:
                     if isinstance(b, dict) and b.get("type") == "tool_use" and str(b.get("name") or "").endswith("wrap_up"):
                         e = b.get("input") or {}
+                        if (e.get("ask") or e.get("blocked")) and reparle and not encore:
+                            return "", ""
                         if e.get("ask") or e.get("blocked"):
                             return str(e.get("ask") or e.get("recap") or "elle attend ta réponse"), premier_bouton(e)
                         return "", ""
+                if any(isinstance(b, dict) and b.get("type") == "text" and str(b.get("text") or "").strip() for b in c):
+                    texte_vu = True
     return "", ""
 
 
@@ -275,13 +287,15 @@ PARLE_DE_MERGE = re.compile(r"merg|fusion", re.I)
 
 
 def question_encore_ouverte(resume, propres):
-    """Une session dont les PR sont toutes mergées ou fermées attend-elle encore une réponse ? Oui, sauf
-    si sa question n'était que le merge de ces PR-là : celle-ci est réglée."""
-    texte = str(resume.get("needs_action") or resume.get("status_detail") or "")
-    if not PARLE_DE_MERGE.search(texte):
-        return True
+    """Une session dont les PR sont toutes mergées ou fermées attend-elle encore une réponse ? Non si
+    sa question ne cite que ces PR-là (les merger, y poser un accord : c'est réglé), ni si elle ne
+    parle que d'un merge sans en citer aucune. `resume` : le résumé de l'app, ou le texte de la question."""
+    texte = resume if isinstance(resume, str) else str(resume.get("needs_action") or resume.get("status_detail") or "")
+    citees = re.findall(r"#(\d+)", texte)
+    if not citees:
+        return not PARLE_DE_MERGE.search(texte)
     siennes = {str(p.get("prNumber")) for p in propres}
-    return any(n not in siennes for n in re.findall(r"#(\d+)", texte))
+    return any(n not in siennes for n in citees)
 
 
 def classer_session(d, now, transcriptions=None):
@@ -317,11 +331,16 @@ def classer_session(d, now, transcriptions=None):
     actif = act > edge + 1500 and now - act < 15 * 60 * 1000
     tour_fini = etat != "travaille" or (not actif and not tour_en_cours(d, now, transcriptions, fond=False))
     if tour_fini and act and now - act < 3 * JOUR:
-        demande, reco = derniere_demande(d, transcriptions)
+        # Résumé de l'app à jour et qui ne dit pas « bloquée » : elle n'attend plus si elle a reparlé depuis.
+        demande, reco = derniere_demande(d, transcriptions, encore=cat == "blocked" or not fresh)
+    # Ses PR sont toutes mergées ou fermées, et la question ne portait que sur elles : réglée.
+    reglee = bool(demande) and livree and not question_encore_ouverte(demande, propres)
+    if reglee:
+        demande, reco = "", ""
     if demande:
         etat, raison = "attend toi", f"son dernier tour s'est fini sur une question pour toi{depuis}"
     elif livree and etat in ("attend toi", "à relire", "inactif") and not (
-            cat == "blocked" and act and now - act < 3 * JOUR and question_encore_ouverte(s, propres)):
+            not reglee and cat == "blocked" and act and now - act < 3 * JOUR and question_encore_ouverte(s, propres)):
         etat, raison = "fini", "ses PR sont toutes mergées ou fermées"
     return {
         "id": d.get("sessionId"),

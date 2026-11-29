@@ -28,8 +28,8 @@ def session(cat, age_ms, prs=(), frais=True, **plus):
     return d
 
 
-def pr(state, own=True):
-    p = {"prNumber": 1, "state": state, "url": "https://example.invalid/1"}
+def pr(state, own=True, prNumber=1):
+    p = {"prNumber": prNumber, "state": state, "url": "https://example.invalid/1"}
     if own:
         p["own"] = True
     return p
@@ -287,6 +287,46 @@ class Classement(unittest.TestCase):
             for x in (recu("B", "human"), recu("The plugin sent: B", "plugin"), recu("B")):
                 ecrire(demande, fin, x, fin)
                 self.assertNotEqual(collect.classer_session(d, maintenant, trouve)["etat"], "attend toi", x)
+
+    def test_une_question_perimee_disparait(self):
+        import tempfile, time as t
+        maintenant = t.time() * 1000
+        with tempfile.TemporaryDirectory() as dossier:
+            chemin = os.path.join(dossier, "cli.jsonl")
+            def ecrire(*entrees):
+                open(chemin, "w").write("\n".join(json.dumps(e) for e in entrees) + "\n")
+                os.utime(chemin, (maintenant / 1000 - 3600, maintenant / 1000 - 3600))
+            trouve = lambda cli: [chemin]
+            def demande(ask):
+                return {"type": "assistant", "message": {"stop_reason": "tool_use", "content": [
+                    {"type": "tool_use", "id": "w", "name": "mcp__x__wrap_up", "input": {"recap": "…", "ask": ask}}]}}
+            retour = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "w"}]}}
+            fin = {"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "…"}]}}
+            pair = {"type": "user", "isMeta": True, "origin": {"kind": "peer"}, "message": {"content": [{"type": "text", "text": "Another Claude session sent a message: Oui"}]}}
+            def cas(cat, prs, frais=True):
+                d = session(cat, 3_600_000, prs, frais=frais, cliSessionId="cli")
+                d["lastActivityAt"] = d["lastTurnEdgeAt"] = maintenant - 3_600_000
+                return collect.classer_session(d, maintenant, trouve)["etat"]
+            # Sa PR est mergée, et la question ne citait qu'elle (pas seulement pour un merge) : réglée.
+            ecrire(demande("Tu poses l'étiquette d'accord sur la PR #7 ?"), retour, fin)
+            self.assertEqual(cas("blocked", [pr("MERGED", prNumber=7)]), "fini")
+            # Tant que la PR est ouverte, ou si la question cite autre chose, elle attend.
+            self.assertEqual(cas("blocked", [pr("OPEN", prNumber=7)]), "attend toi")
+            ecrire(demande("Pour #7 c'est fait ; je lance #9 ?"), retour, fin)
+            self.assertEqual(cas("blocked", [pr("MERGED", prNumber=7)]), "attend toi")
+            # Elle parle d'un merge sans citer de PR, et tout est mergé : réglée.
+            ecrire(demande("Redémarrer tout de suite, ou attendre le merge du correctif ?"), retour, fin)
+            self.assertEqual(cas("blocked", [pr("MERGED", prNumber=7)]), "fini")
+            # Elle a reparlé depuis sa question, après un message d'une autre session, et l'app
+            # dit qu'elle a terminé : la vieille question ne revient pas.
+            ecrire(demande("Option A ou B ?"), retour, fin, pair, fin)
+            self.assertNotEqual(cas("completed", []), "attend toi")
+            # L'app dit qu'elle attend toujours, ou son résumé n'est plus à jour : la question reste.
+            self.assertEqual(cas("blocked", []), "attend toi")
+            self.assertEqual(cas("completed", [], frais=False), "attend toi")
+            # Le texte de fin du même tour que la question n'est pas « reparler ».
+            ecrire(demande("Option A ou B ?"), retour, fin)
+            self.assertEqual(cas("completed", []), "attend toi")
 
     def test_pr_mergees_et_question_qui_ne_porte_pas_sur_leur_merge(self):
         siennes = [{"prNumber": 7}]
