@@ -17,6 +17,8 @@ export type Session = {
   detail: string
   /** Ce que la session recommande de répondre à sa question, quand elle l'a dit. */
   reco?: string
+  /** La question affichée est celle que la session a posée en fin de tour (sinon : celle du résumé de l'app). */
+  posee?: boolean
   /** Les réponses que la session propose avec sa question, dans l'ordre (la première est sa recommandation). */
   choix?: string[]
   /** Sa question demande un merge, un push ou un accord (réglage « accordsDirects ») : elle se répond dans la session. */

@@ -1743,3 +1743,20 @@ test('« Résoudre le conflit » : sa session ne tourne pas, la demande part dan
   expect(toasts.at(-1)).toBe('Envoyé à Claude ici : résoudre le conflit de #429')
   await ui.unmount()
 })
+
+const RESUME_RECO = { exitCode: 0, stdout: RESUME.replace('❓ Laquelle des deux options ?', '❓ Je rouvre la revue ? (reco : Oui, rouvre)'), stderr: '' }
+
+test('la question affichée est celle que la session a posée : la reco de son résumé express va avec', async ($, on) => {
+  await lancer($, on, avecSession('local_a', { posee: true }), RESUME_RECO)
+  const ui = await $.ui.mount(pane())
+  expect(await ui.find({ type: 'Text', text: 'Sa reco : Oui, rouvre' })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('la question affichée vient du résumé de l’app : la reco du résumé express, qui répond peut-être à une autre, n’est pas reprise', async ($, on) => {
+  await lancer($, on, avecSession('local_a', { posee: false }), RESUME_RECO)
+  const ui = await $.ui.mount(pane())
+  expect(await ui.find({ type: 'Text', text: 'Sa reco : Oui, rouvre' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: 'Sa reco : aucune donnée' })).toBeTruthy()
+  await ui.unmount()
+})

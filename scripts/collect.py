@@ -589,6 +589,9 @@ def classer_session(d, now, transcriptions=None, revues=None, accords=(), avec_r
         "detail": masque(question[:300]),
         # Ce que la session recommande de répondre à sa question (le premier bouton qu'elle proposait).
         "reco": masque(reco[:80]),
+        # La question affichée est-elle celle qu'elle a posée en fin de tour ? Sinon elle vient du résumé
+        # de l'app, et une recommandation lue ailleurs (son résumé express) peut répondre à une autre question.
+        "posee": bool(demande),
         # Les réponses qu'elle propose avec sa question, dans l'ordre (la première est sa recommandation).
         "choix": [masque(c[:60]) for c in choix[:4]],
         # Ses propres PR sont toutes mergées ou fermées : les merger, c'était déjà valider son travail.

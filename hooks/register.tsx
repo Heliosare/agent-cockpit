@@ -672,9 +672,12 @@ async function merger($: EngineInterface, choix: Pr[], modele: string): Promise<
 // reaches it as a message from this pane, saying which button the person
 // pressed and for which question: the session decides what it makes of it.
 // What the session recommends answering: the first button it offered with its
-// question, else the « (reco : …) » its express summary quotes.
+// question, else the « (reco : …) » its express summary quotes. Not when the
+// question shown is the app's own wording, not the one the session asked at the
+// end of its turn: the summary's recommendation may then answer another question.
 function recoDe(s: Session, resume?: string): string {
   if (s.reco) return s.reco
+  if (s.posee === false) return ''
   const question = (resume ?? '').split('\n').find(l => l.startsWith('❓')) ?? ''
   const trouvees = [...question.matchAll(/\(reco : ((?:[^()]|\([^()]*\))*)\)/g)].map(m => (m[1] ?? '').trim()).filter(Boolean)
   return trouvees.join(' ; ')

@@ -42,6 +42,8 @@ class Classement(unittest.TestCase):
     def test_question_en_attente(self):
         s = self.etat(session("blocked", HEURE))
         self.assertEqual(s["etat"], "attend toi")
+        # Sans question lue dans sa conversation, celle affichée est celle du résumé de l'app.
+        self.assertFalse(s["posee"])
 
     def test_ses_pr_sont_mergees_la_session_est_finie(self):
         s = self.etat(session("blocked", 5 * collect.JOUR, [pr("MERGED"), pr("MERGED"), pr("CLOSED")]))
@@ -237,6 +239,8 @@ class Classement(unittest.TestCase):
             r = collect.classer_session(d, maintenant, trouve)
             self.assertEqual(r["etat"], "attend toi")
             self.assertEqual(r["detail"], "J'applique les étapes sur le serveur ?")
+            # La question affichée est bien celle qu'elle a posée.
+            self.assertTrue(r["posee"])
             # Sa recommandation : le premier bouton qu'elle proposait.
             self.assertEqual(r["reco"], "Oui, applique")
             # Un tour fini sans question : la règle « livrée » reprend.
