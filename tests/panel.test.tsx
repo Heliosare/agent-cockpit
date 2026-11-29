@@ -1399,6 +1399,33 @@ test('une question qui demande un merge ou un accord se répond dans la session'
   await ui.unmount()
 })
 
+test('la session du panneau, listée, garde ses réponses en un clic même si sa question demande un accord', async ($, on) => {
+  const snap = { ...avecSession('local_a', { direct: true, epingle: true, detail: 'Je merge la PR ?' }), moi: { favori: true, id: 'local_a' } }
+  const { envois, sent } = await lancer($, on, snap)
+  const ui = await $.ui.mount(pane())
+  expect(await ui.find({ type: 'Text', text: 'Répondre :' })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: 'Répondre dans la session :' })).toBeUndefined()
+  expect(await ui.find({ key: 'ouvrir-session-local_a' })).toBeUndefined()
+  expect((await ui.find({ key: 'rep-local_a-0' }))?.props.label).toBe('Oui')
+  expect(await textes(ui)).not.toContain('Sa question demande un merge, un push ou un accord : elle se répond dans la session')
+  await ui.press({ key: 'rep-local_a-0' })
+  expect(envois).toEqual([])
+  expect(sent).toEqual(['Oui'])
+  await ui.unmount()
+})
+
+test('la session du panneau, avec ses propres réponses et une question d\'accord : ce sont elles qui s\'affichent', async ($, on) => {
+  const snap = { ...avecSession('local_a', { direct: true, suivi: true, choix: ['Oui, merge', 'Pas encore'] }), moi: { favori: true, id: 'local_a' } }
+  const { sent } = await lancer($, on, snap)
+  const ui = await $.ui.mount(pane())
+  expect((await ui.find({ key: 'rep-local_a-0' }))?.props.label).toBe('Oui, merge')
+  expect((await ui.find({ key: 'rep-local_a-1' }))?.props.label).toBe('Pas encore')
+  expect(await ui.find({ key: 'ouvrir-session-local_a' })).toBeUndefined()
+  await ui.press({ key: 'rep-local_a-1' })
+  expect(sent).toEqual(['Pas encore'])
+  await ui.unmount()
+})
+
 test('les réponses que la session propose remplacent « Oui / Non », et partent telles quelles', async ($, on) => {
   const { envois } = await lancer($, on, avecSession('local_a', { reco: 'Option A', choix: ['Option A', 'Garder ta recommandation'] }))
   const ui = await $.ui.mount(pane())

@@ -238,9 +238,9 @@ function attendSaPr(s: Session): boolean {
   const citees = [...texte.matchAll(/#(\d+)/g)].map(m => Number(m[1]))
   return citees.every(n => (s.prsOuvertes ?? []).includes(n))
 }
-function raisonSession(s: Session): string {
+function raisonSession(s: Session, ici = ''): string {
   if (!attendSaPr(s)) {
-    if (aQuestionDirecte(s)) return 'Sa question demande un merge, un push ou un accord : elle se répond dans la session'
+    if (aQuestionDirecte(s, ici)) return 'Sa question demande un merge, un push ou un accord : elle se répond dans la session'
     return s.raison ?? ''
   }
   const prs = (s.prsOuvertes ?? []).map(n => `#${n}`).join(', ')
@@ -248,9 +248,11 @@ function raisonSession(s: Session): string {
 }
 
 // A question that asks for a merge, a push or an approval is answered in the
-// session itself: the pane offers no one-press answer to it.
-function aQuestionDirecte(s: Session): boolean {
-  return s.etat === 'attend toi' && !!s.direct && !s.revues?.length && !s.revueFermee
+// session itself: the pane offers no one-press answer to it. Not for the
+// pane's own session (`ici`): there the press is already the person's own
+// message in that conversation.
+function aQuestionDirecte(s: Session, ici = ''): boolean {
+  return s.etat === 'attend toi' && !!s.direct && !s.revues?.length && !s.revueFermee && !(ici && s.id === ici)
 }
 
 function etatLibre(s: Session): Etat {
@@ -1561,7 +1563,7 @@ export const register: Register = on => {
       const mots = siennes.length
         ? siennes.map((mot, i) => ({ mot, i }))
         : (data.reponses ?? REPONSES_DEFAUT).map((mot, i) => ({ mot, i })).filter(m => reco || !SUIT_LA_RECO.test(m.mot))
-      const direct = aQuestionDirecte(s)
+      const direct = aQuestionDirecte(s, data.moi?.id ?? '')
       return (
         <Box flexDirection="column" rowGap="xs">
           {echec ? (
@@ -1703,7 +1705,7 @@ export const register: Register = on => {
               {parts.titreSeul}
             </Box>
             <Box flexDirection="row" alignItems="center" gap={1} paddingLeft={C_MARQUE + 1}>
-              {pastille(l.etat, l.sorte === 'pr' ? raisonPr(l.p) : raisonSession(l.s), l.cle)}
+              {pastille(l.etat, l.sorte === 'pr' ? raisonPr(l.p) : raisonSession(l.s, data.moi?.id ?? ''), l.cle)}
               {parts.sousTitre}
               {date}
               <Box flexGrow={1} />
@@ -1723,7 +1725,7 @@ export const register: Register = on => {
               {parts.marque}
             </Box>
             <Box width={C_ETAT} flexShrink={0} alignItems="center">
-              {pastille(l.etat, l.sorte === 'pr' ? raisonPr(l.p) : raisonSession(l.s), l.cle)}
+              {pastille(l.etat, l.sorte === 'pr' ? raisonPr(l.p) : raisonSession(l.s, data.moi?.id ?? ''), l.cle)}
             </Box>
             {parts.titre}
             <Box width={C_DATE} flexShrink={0}>
