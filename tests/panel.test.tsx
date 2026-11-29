@@ -1215,38 +1215,231 @@ test('une session qui n\'attend que le merge de sa PR n\'est pas une tâche de p
   await ui.unmount()
 })
 
-test('« À valider » : une ligne par revue Plannotator ouverte, « Ouvrir » et « Je valide » en deux temps', async ($, on) => {
-  const revues = [
-    { port: 5123, url: 'http://localhost:5123', type: 'Relecture avant commit', session: 'Bug prod', sessionId: 'local_a', phrase: 'Correctif du formulaire, tests verts.', cible: 'mon-worktree' },
-  ]
-  const { sent, ran } = await lancer($, on, { ...SNAP, revues })
+// A session's open Plannotator review, as the collector puts it on its row.
+const REVUE = { port: 5123, url: 'http://localhost:5123', type: 'Relecture avant commit', titre: 'Correctif du formulaire', cible: 'mon-worktree' }
+const avecSession = (id: string, plus: Record<string, unknown>) => ({
+  ...SNAP,
+  sessions: SNAP.sessions.map(s => (s.id === id ? { ...s, ...plus } : s)),
+})
+// Every key in the tree: none may name the old « À valider » group nor « Je valide ».
+const cles = async (ui: any) => (await ui.findAll({})).map((x: { key?: string }) => String(x.key ?? ''))
+const textes = async (ui: any) => (await ui.findAll({ type: 'Text' })).map((t: { text: string }) => t.text.replace(/\s/g, ' ').trim())
+
+test('une revue ouverte est sur la ligne de sa session : « À valider », ce qu\'elle relit, « Ouvrir dans Plannotator », pas de réponse en un clic', async ($, on) => {
+  const snap = avecSession('local_a', { revues: [REVUE] })
+  snap.sessions.push(session('local_e', 'Sans suite', 'attend toi', 500, '17/11 16:00', { detail: 'autre question' }))
+  const { ran, sent, envois } = await lancer($, on, snap)
   const ui = await $.ui.mount(pane())
-  expect(await ui.find({ type: 'Text', text: 'À VALIDER' })).toBeTruthy()
-  expect(await ui.find({ type: 'Text', text: 'Correctif du formulaire, tests verts.' })).toBeTruthy()
-  // Avant « À toi » : c'est ce qui bloque une session.
-  const titres = (await ui.findAll({ type: 'Text' })).map((t: { text: string }) => t.text)
-  expect(titres.indexOf('À VALIDER')).toBeLessThan(titres.indexOf('À TOI'))
-  await ui.press({ key: 'ouvrir-revue-5123' })
+  expect(await pastille(ui, 'À valider')).toBeTruthy()
+  // En tête de « À toi », avant la session qui t'attend, même plus récente.
+  expect((await rangs(ui)).slice(0, 2)).toEqual(['Bug prod', 'Sans suite'])
+  expect(await ui.find({ type: 'Text', text: 'Relecture avant commit : Correctif du formulaire' })).toBeTruthy()
+  // Sa question reste écrite au-dessus.
+  expect(await ui.find({ type: 'Text', text: /réponds\sà\sla\squestion/ })).toBeTruthy()
+  expect((await ui.find({ key: 'revue-ouvrir-5123' }))?.props.label).toBe('Ouvrir dans Plannotator ↗︎')
+  await ui.press({ key: 'revue-ouvrir-5123' })
   expect(ran).toContainEqual(['/usr/bin/open', 'http://localhost:5123'])
-  // « Je valide… » ne part pas au premier clic.
-  await ui.press({ key: 'valider-5123' })
+  // Pas de « Oui / Non » sur cette ligne ; « + À faire » reste.
+  expect(await ui.find({ key: 'rep-local_a-0' })).toBeUndefined()
+  expect(await ui.find({ key: 'plus-tard-local_a' })).toBeTruthy()
+  // Ni groupe « À valider », ni « Je valide ».
+  expect(await ui.find({ type: 'Text', text: 'À VALIDER' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /Je valide/ })).toBeUndefined()
+  expect(await cles(ui)).toContain('revue-ouvrir-5123')
+  for (const cle of await cles(ui)) expect(cle).not.toMatch(/valider|valide-|ouvrir-revue/)
   expect(sent).toEqual([])
-  await ui.press({ key: 'valider-confirmer-5123' })
-  expect(sent).toHaveLength(1)
-  expect(sent[0]).toContain('Je valide la revue Plannotator « Relecture avant commit » de la session « Bug prod » (port 5123, mon-worktree).')
-  // Envoyé une fois : le bouton laisse place à ce qui a été fait.
-  expect(await ui.find({ type: 'Text', text: 'Validation envoyée à Claude' })).toBeTruthy()
-  expect(await ui.find({ key: 'valider-5123' })).toBeUndefined()
-  // Rien d'autre qu'un « open » et la collecte n'a été lancé : le panneau ne valide rien lui-même.
+  expect(envois).toEqual([])
   for (const argv of ran) expect(['/usr/bin/python3', '/usr/bin/open', '/bin/zsh']).toContain(argv[0])
   await ui.unmount()
 })
 
-test('sans revue ouverte, pas de groupe « À valider »', async ($, on) => {
-  await lancer($, on)
+test('deux revues ouvertes pour une session : deux lignes, deux boutons ; sans titre, la cible ; sans rien, le type', async ($, on) => {
+  const revues = [
+    { ...REVUE, port: 5124, titre: '', cible: 'plan.md (+1)', type: 'Plan à valider' },
+    { ...REVUE, port: 5125, titre: '', cible: '', type: 'Document à annoter' },
+  ]
+  await lancer($, on, avecSession('local_a', { revues }))
   const ui = await $.ui.mount(pane())
-  expect(await ui.find({ type: 'Text', text: 'À VALIDER' })).toBeUndefined()
+  expect(await ui.find({ key: 'revue-ouvrir-5124' })).toBeTruthy()
+  expect(await ui.find({ key: 'revue-ouvrir-5125' })).toBeTruthy()
+  expect(await textes(ui)).toEqual(expect.arrayContaining(['Plan à valider : plan.md (+1)', 'Document à annoter']))
+  // « + À faire » une seule fois.
+  expect((await cles(ui)).filter((c: string) => c === 'plus-tard-local_a')).toHaveLength(1)
   await ui.unmount()
+})
+
+test('une revue qu\'aucune ligne ne montre : son bloc en tête de « À toi », compté dans le groupe', async ($, on) => {
+  const revues = [
+    { port: 5200, url: 'http://localhost:5200', type: 'Plan à valider', session: '', sessionId: '', titre: 'Le plan', cible: 'plan.md' },
+    { port: 5201, url: 'http://localhost:5201', type: 'Document à annoter', session: 'Une autre session', sessionId: 'local_y', titre: '', cible: 'notes.md' },
+  ]
+  const { ran } = await lancer($, on, { ...SNAP, revues })
+  const ui = await $.ui.mount(pane())
+  const t = await textes(ui)
+  expect(t).toContain('Plan à valider · session inconnue')
+  expect(t).toContain('Document à annoter · Une autre session')
+  expect(t).toContain('Le plan')
+  expect(t).toContain('notes.md')
+  // Sous la bande « À toi », avant ses lignes.
+  expect(t.indexOf('À TOI')).toBeLessThan(t.indexOf('Le plan'))
+  expect(t.indexOf('Le plan')).toBeLessThan(t.indexOf('Bug prod'))
+  expect(await ui.find({ type: 'Text', text: '5 · ta réponse, ta relecture, ta vérification ou ton merge' })).toBeTruthy()
+  await ui.press({ key: 'revue-ouvrir-5200' })
+  expect(ran).toContainEqual(['/usr/bin/open', 'http://localhost:5200'])
+  await ui.unmount()
+})
+
+test('la première ligne compte les revues à valider, sans compter leur session une seconde fois', async ($, on) => {
+  await lancer($, on, avecSession('local_a', { revues: [REVUE] }))
+  const ui = await $.ui.mount(pane())
+  expect(await ui.find({ type: 'Text', text: /Prod en ligne · 1 revue à valider · 1 à relire · 1 PR prête/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /t'attend/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('la première ligne compte aussi les revues qu\'aucune ligne ne montre', async ($, on) => {
+  const autre = { port: 5200, url: 'http://localhost:5200', type: 'Plan à valider', session: '', titre: '', cible: '' }
+  await lancer($, on, { ...avecSession('local_a', { revues: [REVUE] }), revues: [autre] })
+  const vignette = await $.ui.mount(pane({ placement: 'widget', anchoredEdges: ['bottom', 'right'] }))
+  expect(await vignette.find({ type: 'Text', text: '2 revues à valider · 1 à relire · 1 PR prête' })).toBeTruthy()
+  await vignette.unmount()
+})
+
+const FERMEE = { etat: 'fermee', quand: '25/11 à 18:29', type: 'Relecture avant commit', cible: 'plan.md' }
+const TEXTE_ROUVRIR =
+  "La revue Plannotator que tu m'avais ouverte (Relecture avant commit, plan.md) n'est plus ouverte, et je n'ai rien décidé. Rouvre-la à l'identique et redonne-moi son adresse. Ne change rien d'autre."
+
+test('une revue qui n\'est plus ouverte se dit sur la ligne ; « Faire rouvrir la revue » le demande à sa session', async ($, on) => {
+  const snap = avecSession('local_a', { revueFermee: FERMEE })
+  snap.sessions.push(session('local_e', 'Sans suite', 'attend toi', 90, '17/11 16:00', { revueFermee: { ...FERMEE, etat: 'interrompue', quand: '24/11 à 09:05' } }))
+  const { envois, sent, toasts } = await lancer($, on, snap)
+  const ui = await $.ui.mount(pane())
+  const t = await textes(ui)
+  expect(t).toContain("Sa revue Plannotator n'est plus ouverte : fermée sans décision le 25/11 à 18:29.")
+  expect(t).toContain("Sa revue Plannotator n'est plus ouverte : interrompue sans décision, lancée le 24/11 à 09:05.")
+  expect(await ui.find({ key: 'rep-local_a-0' })).toBeUndefined()
+  expect(await ui.find({ key: 'plus-tard-local_a' })).toBeTruthy()
+  expect((await ui.find({ key: 'rouvrir-local_a' }))?.props.label).toBe('Faire rouvrir la revue')
+  await ui.press({ key: 'rouvrir-local_a' })
+  expect(envois).toHaveLength(1)
+  expect(JSON.stringify(envois[0]?.to)).toContain('cli-a')
+  expect(envois[0]?.text).toBe(`Demande de l'utilisateur, par un bouton de son panneau de bord. ${TEXTE_ROUVRIR}`)
+  expect(sent).toEqual([])
+  expect(toasts.at(-1)).toBe('Envoyé à la session « Bug prod » : rouvrir sa revue')
+  // Demandé : la marque, avec l'heure, à la place du bouton.
+  expect(await ui.find({ key: 'rouvrir-local_a' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^Réouverture demandée à \d\d:\d\d$/ })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('« Faire rouvrir la revue » : sa session ne tourne pas, la demande part dans la session du panneau, qui la transmet', async ($, on) => {
+  const { envois, sent } = await lancer($, on, avecSession('local_a', { revueFermee: FERMEE }))
+  joignable = 'non'
+  const ui = await $.ui.mount(pane())
+  await ui.press({ key: 'rouvrir-local_a' })
+  expect(envois).toHaveLength(2)
+  expect(sent).toEqual([
+    `${TEXTE_ROUVRIR}\nCette demande est pour la session « Bug prod » (local_a), qui ne tourne pas en ce moment : transmets-la-lui telle quelle.`,
+  ])
+  expect(await ui.find({ type: 'Text', text: /^Réouverture demandée à/ })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('« Faire rouvrir la revue » : un envoi raté retire la marque et le dit', async ($, on) => {
+  const { sent, toasts } = await lancer($, on, avecSession('local_a', { revueFermee: { ...FERMEE, cible: '' } }))
+  joignable = 'non'
+  promptRefuse = true
+  const ui = await $.ui.mount(pane())
+  await ui.press({ key: 'rouvrir-local_a' })
+  await new Promise<void>(r => setTimeout(() => r(), 30))
+  expect(sent).toEqual([])
+  expect(toasts.at(-1)).toContain('Demande non envoyée : ')
+  expect(await ui.find({ type: 'Text', text: /^Réouverture demandée/ })).toBeUndefined()
+  expect(await ui.find({ key: 'rouvrir-local_a' })).toBeTruthy()
+  // Sans cible connue : « le même document ».
+  promptRefuse = false
+  await ui.press({ key: 'rouvrir-local_a' })
+  await new Promise<void>(r => setTimeout(() => r(), 30))
+  expect(sent[0]).toContain('(Relecture avant commit, le même document)')
+  await ui.unmount()
+})
+
+test('« Faire rouvrir la revue » pour la session du panneau : son prochain message, le texte seul', async ($, on) => {
+  const { envois, sent } = await lancer($, on, { ...avecSession('local_a', { revueFermee: FERMEE }), moi: { favori: true, id: 'local_a' } })
+  const ui = await $.ui.mount(pane())
+  await ui.press({ key: 'rouvrir-local_a' })
+  expect(envois).toEqual([])
+  expect(sent).toEqual([TEXTE_ROUVRIR])
+  await ui.unmount()
+})
+
+test('une session qui n\'attend que le merge de sa PR garde sa raison, même si sa question demande un accord', async ($, on) => {
+  await lancer($, on, avecSession('local_a', { detail: 'PR prête, je la merge ?', prsOuvertes: [614], direct: true }))
+  const ui = await $.ui.mount(pane())
+  expect(await pastille(ui, 'Attend PR')).toBeTruthy()
+  const t = await textes(ui)
+  expect(t).toContain('Rien à faire dans la session : sa PR #614 attend ton merge, sur sa propre ligne')
+  expect(t).not.toContain('Sa question demande un merge, un push ou un accord : elle se répond dans la session')
+  await ui.unmount()
+})
+
+test('une question qui demande un merge ou un accord se répond dans la session', async ($, on) => {
+  const { ran, envois } = await lancer($, on, avecSession('local_a', { direct: true, reco: 'Oui, merge' }))
+  const ui = await $.ui.mount(pane())
+  expect(await ui.find({ type: 'Text', text: 'Sa reco : Oui, merge' })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: 'Répondre dans la session :' })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: 'Répondre :' })).toBeUndefined()
+  expect(await ui.find({ key: 'rep-local_a-0' })).toBeUndefined()
+  expect(await ui.find({ key: 'plus-tard-local_a' })).toBeTruthy()
+  expect((await ui.find({ key: 'ouvrir-session-local_a' }))?.props.label).toBe('Ouvrir la session ↗︎')
+  await ui.press({ key: 'ouvrir-session-local_a' })
+  expect(ran).toContainEqual(['/usr/bin/open', 'claude://code/continue?session=local_a&source=desktop_action'])
+  expect(envois).toEqual([])
+  expect(await textes(ui)).toContain('Sa question demande un merge, un push ou un accord : elle se répond dans la session')
+  await ui.unmount()
+})
+
+test('les réponses que la session propose remplacent « Oui / Non », et partent telles quelles', async ($, on) => {
+  const { envois } = await lancer($, on, avecSession('local_a', { reco: 'Option A', choix: ['Option A', 'Garder ta recommandation'] }))
+  const ui = await $.ui.mount(pane())
+  expect((await ui.find({ key: 'rep-local_a-0' }))?.props.label).toBe('Option A')
+  expect((await ui.find({ key: 'rep-local_a-1' }))?.props.label).toBe('Garder ta recommandation')
+  expect(await ui.find({ key: 'rep-local_a-2' })).toBeUndefined()
+  expect(await ui.find({ type: 'Button', text: 'Oui' })).toBeUndefined()
+  await ui.press({ key: 'rep-local_a-1' })
+  expect(envois[0]?.text).toBe(
+    "Réponse de l'utilisateur à ta question « réponds à la question », donnée par un bouton de son panneau de bord : Garder ta recommandation.",
+  )
+  expect(await ui.find({ type: 'Text', text: 'Réponse envoyée : Garder ta recommandation' })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('la question d\'une session s\'affiche en entier, sur plusieurs lignes', async ($, on) => {
+  const longue = `Faut-il ${'reprendre la migration des données '.repeat(8)}avant la mise à jour ?`
+  await lancer($, on, avecSession('local_a', { detail: longue }))
+  const ui = await $.ui.mount(pane())
+  const question = await ui.find({ type: 'Text', text: `↳ ${longue}` })
+  expect(question).toBeTruthy()
+  expect(question?.props.wrap).not.toBe('truncate-end')
+  await ui.unmount()
+})
+
+test('une PR en conflit dont la session travaille déjà sur ce conflit : « sa session y travaille », pas de bouton', async ($, on) => {
+  const auteurs = { '429': { id: 'local_b', cli: 'cli-b', activite: 300 } }
+  await lancer($, on, { ...avecSession('local_b', { detail: 'Rebase sur dev, conflits en cours de résolution' }), auteurs })
+  const ui = await $.ui.mount(pane())
+  expect(await textes(ui)).toContain('· sa session y travaille')
+  expect(await ui.find({ key: 'conflit-429' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('une PR en conflit dont la session travaille sur autre chose : le bouton reste', async ($, on) => {
+  const auteurs = { '429': { id: 'local_b', cli: 'cli-b', activite: 300 } }
+  await lancer($, on, { ...avecSession('local_b', { detail: 'écrit les tests du formulaire' }), auteurs })
+  const autre = await $.ui.mount(pane())
+  expect(await autre.find({ key: 'conflit-429' })).toBeTruthy()
+  expect(await autre.find({ type: 'Text', text: /sa session y travaille/ })).toBeUndefined()
+  await autre.unmount()
 })
 
 test('au survol d\'une pastille : pourquoi cet état', async ($, on) => {

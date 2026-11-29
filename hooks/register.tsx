@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { AFaire, CleTri, Consignes, DetailGarde, EtatSession, Fiche, Pile, Pr, Resume, Revue, Session, Snapshot, Tache, Tri, Vue } from '../types'
+import type { AFaire, CleTri, Consignes, DetailGarde, EtatSession, Fiche, Pile, Pr, Resume, RevueSession, Session, Snapshot, Tache, Tri, Vue } from '../types'
 
 const PANE = 'cockpit'
 // The pane's title, unless the settings give another (« titre »).
@@ -18,6 +18,7 @@ const VUE_DEFAUT: Vue = {
   confirmeOk: null,
   okDemande: {},
   conflitDemande: {},
+  rouvertureDemandee: {},
   ouverts: [],
   repondu: {},
   echecs: {},
@@ -27,14 +28,14 @@ const VUE_DEFAUT: Vue = {
 // Change a tag when the value's fields change: it declines what an earlier
 // version stored, which outlives a reload.
 const snapshot = atom({ plugin: 'agent-cockpit', key: 'snapshot' } as const, null as Snapshot | null, {
-  shape: 'snapshot-6',
+  shape: 'snapshot-7',
 })
 // Express summaries made in advance for the sessions that wait for the
 // person, shared through a file so that two panes do not make them twice.
 const fiches = atom({ plugin: 'agent-cockpit', key: 'fiches' } as const, {} as Record<string, Fiche>, { shape: 'fiches-1' })
 
 const vue = atom({ plugin: 'agent-cockpit', key: 'vue' } as const, VUE_DEFAUT, {
-  shape: 'vue-12',
+  shape: 'vue-13',
 })
 
 // What the pane offers before the person writes their own tasks in the
@@ -53,7 +54,7 @@ const TACHES_DEFAUT: Tache[] = [
 ]
 
 // What a button asks of Claude, as a text with holes ({numero}, {titre},
-// {branche} ; {liste}, {nombre} ; {nom}, {port}, {detail}). The settings may
+// {branche} ; {liste}, {nombre} ; {nom}, {port}, {detail} ; {type}, {cible}). The settings may
 // rewrite each one (« consignes ») to fit a team's own way of working.
 const CONSIGNES_DEFAUT: Required<Consignes> = {
   tester: `Ouvre la PR #{numero} (« {titre} », branche {branche}) dans ton navigateur intégré (preview_start), pour que je la teste.
@@ -68,8 +69,6 @@ Avant chaque merge : lis la PR et ses commentaires, vérifie que ses contrôles 
 Après chaque merge : arrête les serveurs locaux de cette PR et supprime son worktree. Puis mets à jour les piles gardées (« piles » des réglages) avec la branche de base, sans écraser une modification locale (s'il y en a une, dis-le), et vérifie qu'elles répondent ; redémarre-les si besoin.
 À la fin : une ligne par PR, mergée ou non, et l'état des piles gardées.`,
   lancer: 'Lance la pile locale « {nom} » (port {port}){detail}. Ne pousse rien.',
-  valider: `Je valide la revue Plannotator « {type} » de la session « {session} » (port {port}, {cible}).
-C'est mon accord pour cette revue seulement. Si tu n'es pas cette session, transmets-le-lui en citant ces mots, sans rien y ajouter.`,
   relais: `Ma réponse à la session « {session} » ({id}), que mon panneau n'a pas pu joindre parce qu'elle ne tourne pas en ce moment.
 Sa question : « {question} ».
 Ma réponse, mot pour mot : « {mot} ».
@@ -78,6 +77,8 @@ Transmets-la-lui en citant ces mots, sans rien y ajouter, et dis-moi quand c'est
 Mets la branche à jour avec {base}, résous les conflits, relance les tests et les contrôles de la PR, puis pousse la branche.
 Pas de merge.`,
   ok: '{label} #{numero} : je valide la modification des tests verrouillés listés ({fichiers}). Ajoute seulement le label {label} sur #{numero}, pas de merge.',
+  rouvrir:
+    "La revue Plannotator que tu m'avais ouverte ({type}, {cible}) n'est plus ouverte, et je n'ai rien décidé. Rouvre-la à l'identique et redonne-moi son adresse. Ne change rien d'autre.",
 }
 
 type Config = {
@@ -226,6 +227,8 @@ function etatSession(s: Session): Etat {
 // thing to act on, the session is not one more task.
 const PARLE_DE_MERGE = /merg|fusion/i
 function attendSaPr(s: Session): boolean {
+  // A review waits for the person on the session's own row, whatever else it says.
+  if (s.revues?.length || s.revueFermee) return false
   if (!s.prsOuvertes?.length) return false
   if (s.etat === 'fini') return s.vu === false
   const texte = `${s.detail} ${s.reco ?? ''}`
@@ -236,12 +239,23 @@ function attendSaPr(s: Session): boolean {
   return citees.every(n => (s.prsOuvertes ?? []).includes(n))
 }
 function raisonSession(s: Session): string {
-  if (!attendSaPr(s)) return s.raison ?? ''
+  if (!attendSaPr(s)) {
+    if (aQuestionDirecte(s)) return 'Sa question demande un merge, un push ou un accord : elle se répond dans la session'
+    return s.raison ?? ''
+  }
   const prs = (s.prsOuvertes ?? []).map(n => `#${n}`).join(', ')
   return `Rien à faire dans la session : sa PR ${prs} attend ton merge, sur sa propre ligne`
 }
 
+// A question that asks for a merge, a push or an approval is answered in the
+// session itself: the pane offers no one-press answer to it.
+function aQuestionDirecte(s: Session): boolean {
+  return s.etat === 'attend toi' && !!s.direct && !s.revues?.length && !s.revueFermee
+}
+
 function etatLibre(s: Session): Etat {
+  // An open Plannotator review: the first thing the person has to decide.
+  if (s.revues?.length) return { nom: 'À valider', teinte: 'orange', rang: -1, groupe: 'toi' }
   if (attendSaPr(s)) return { nom: 'Attend PR', teinte: 'gris', rang: 4.5, groupe: 'cours' }
   // Finished, and the person has not opened it since: its result is theirs to check.
   // Not once its own PRs are all merged: merging them was the check.
@@ -324,13 +338,17 @@ function pluriel(n: number, mot: string): string {
 
 // What waits for the person, in one line: the first row of the pane, the one
 // that still shows when another pane leaves it a single row.
-function resume(sessions: readonly Session[], prs: readonly Pr[] | null | undefined): string {
+function resume(sessions: readonly Session[], prs: readonly Pr[] | null | undefined, autresRevues = 0): string {
   const compte = (nom: string) => sessions.filter(s => etatSession(s).nom === nom).length
+  // Open reviews first, those on a session's row and the others; such a
+  // session is not counted again among those that wait.
+  const revues = sessions.reduce((n, s) => n + (s.revues?.length ?? 0), 0) + autresRevues
   const attend = compte("T'attend")
   const relire = compte('À relire')
   const verifier = compte('À vérifier')
   const pretes = (prs ?? []).filter(p => etatPr(p).nom === 'Prête').length
   const parts = [
+    revues > 0 ? `${pluriel(revues, 'revue')} à valider` : '',
     attend > 0 ? `${pluriel(attend, 'session')} t'attend${attend > 1 ? 'ent' : ''}` : '',
     relire > 0 ? `${relire} à relire` : '',
     verifier > 0 ? `${verifier} à vérifier` : '',
@@ -843,6 +861,56 @@ async function resoudre(
   void $.prompt.submit({ text: texte + suite }).catch(rate)
 }
 
+// « Faire rouvrir la revue »: the request goes to the session whose review is
+// no longer open, as « Résoudre le conflit » does; when it does not run, to the
+// session that shows the pane, as the person's own prompt, which passes it on.
+// The button itself opens nothing.
+async function rouvrir($: EngineInterface, s: Session, ici: string, modele: string): Promise<void> {
+  const r = s.revueFermee
+  const texte = remplir(modele, { type: r?.type ?? 'Revue', cible: r?.cible || 'le même document' })
+  const maintenant = await $.clock.now()
+  await update($, vue, (x: Vue) => ({
+    ...VUE_DEFAUT,
+    ...x,
+    rouvertureDemandee: { ...(x.rouvertureDemandee ?? {}), [s.id]: maintenant },
+  }))
+  const rate = (err: unknown): void => {
+    const raison = err instanceof Error ? err.message : String(err)
+    void update($, vue, (x: Vue) => {
+      const rouvertureDemandee = { ...(x.rouvertureDemandee ?? {}) }
+      delete rouvertureDemandee[s.id]
+      return { ...VUE_DEFAUT, ...x, rouvertureDemandee }
+    }).catch(() => undefined)
+    $.ui.toast(`Demande non envoyée : ${raison || 'envoi refusé'}`)
+  }
+  if (s.id === ici) {
+    $.ui.toast('Envoyé à Claude ici : rouvrir la revue')
+    void $.prompt.submit({ text: texte }).catch(rate)
+    return
+  }
+  for (const sessionId of [s.cli, s.id].filter((a): a is string => Boolean(a))) {
+    try {
+      const envoi = await $.session.send({ to: { sessionId }, text: `Demande de l'utilisateur, par un bouton de son panneau de bord. ${texte}` })
+      if (envoi.isDelivered) {
+        $.ui.toast(`Envoyé à la session « ${s.titre} » : rouvrir sa revue`)
+        return
+      }
+    } catch {
+      // not running: the pane's session takes it
+    }
+  }
+  $.ui.toast(`Confié à Claude ici, pour « ${s.titre} » : rouvrir sa revue`)
+  void $.prompt
+    .submit({ text: `${texte}\nCette demande est pour la session « ${s.titre} » (${s.id}), qui ne tourne pas en ce moment : transmets-la-lui telle quelle.` })
+    .catch(rate)
+}
+
+// « HH:MM » of a moment, in this computer's time.
+function heureMinute(ms: number): string {
+  const d = new Date(ms)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+
 async function envoyer($: EngineInterface, texte: string, libelle: string): Promise<void> {
   await update($, vue, (v: Vue) => ({ ...VUE_DEFAUT, ...v, dernierEnvoi: `Envoyé : ${libelle}` }))
   $.ui.toast(`Envoyé à Claude : ${libelle}`)
@@ -969,7 +1037,9 @@ export const register: Register = on => {
             const quand = enMerge[p.numero]
             return quand !== undefined && maintenantVue - quand < DUREE_MERGE ? { ...p, enMerge: true } : p
           })
-    const aFaire = resume(data.sessions, prsVues)
+    // The open Plannotator reviews that no session's row shows.
+    const revues = data.revues ?? []
+    const aFaire = resume(data.sessions, prsVues, revues.length)
     const consignes = { ...CONSIGNES_DEFAUT, ...(data.consignes ?? {}) }
     // The word on an approved PR: the team's own label.
     const motOk = data.labelOk || 'approuvée'
@@ -1245,11 +1315,19 @@ export const register: Register = on => {
         const demande = (v.conflitDemande ?? {})[p.numero]
         const enAttente = demande !== undefined && maintenantVue - demande < 30 * 60_000
         const accord = suiteAccord(p)
+        // The session that opened the PR is at work on this very conflict: nothing to ask it.
+        const auteur = (data.auteurs ?? {})[String(p.numero)]
+        const sienne = auteur ? data.sessions.find(x => x.id === auteur.id) : undefined
+        const yTravaille = !!sienne && sienne.etat === 'travaille' && /conflit|conflict|rebase/i.test(sienne.detail)
         return (
           <Box flexDirection="column">
           <Box flexDirection="row" alignItems="center" gap={1}>
             <Text size="footnote" color="warning">{`En conflit avec ${p.base}`}</Text>
-            {enAttente ? (
+            {yTravaille ? (
+              <Text size="footnote" dimColor>
+                · sa session y travaille
+              </Text>
+            ) : enAttente ? (
               <Text size="footnote" dimColor>
                 · résolution demandée
               </Text>
@@ -1399,10 +1477,66 @@ export const register: Register = on => {
       return resumes[s.id]
     }
 
+    // « + À faire » under a session that waits: noted once, then gone.
+    const plusTard = (s: Session) =>
+      notesAFaire.some(a => a.session === s.id)
+        ? null
+        : puce(`plus-tard-${s.id}`, '+ À faire', () => ajouterAFaire($, { texte: s.titre, detail: s.detail, session: s.id }))
+
+    // The button that brings an open review's page back.
+    const ouvrirRevue = (r: RevueSession) =>
+      puce(`revue-ouvrir-${r.port}`, `Ouvrir dans Plannotator ${G.ouvrir}`, () => $.process.run(['/usr/bin/open', r.url]))
+
+    // A session's open reviews: what each one is, and the press that opens it.
+    // No one-press answer: the decision is taken in Plannotator.
+    const revuesSession = (s: Session, liste: RevueSession[]): JSX.Element => (
+      <Box flexDirection="column" rowGap="xs">
+        {liste.map((r, i) => (
+          <Box key={`revue-${s.id}-${r.port}`} flexDirection="column" rowGap="xs">
+            <Text size="footnote">{r.titre || r.cible ? `${r.type} : ${r.titre || r.cible}` : r.type}</Text>
+            <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} rowGap="xs">
+              {ouvrirRevue(r)}
+              {i === liste.length - 1 ? plusTard(s) : null}
+            </Box>
+          </Box>
+        ))}
+      </Box>
+    )
+
+    // A review that is no longer open, nothing decided: said, with the press
+    // that asks the session to open it again; then when that was asked.
+    const revuePerdue = (s: Session, r: NonNullable<Session['revueFermee']>): JSX.Element => {
+      const demande = (v.rouvertureDemandee ?? {})[s.id]
+      const enAttente = demande !== undefined && maintenantVue - demande < 10 * 60_000
+      return (
+        <Box flexDirection="column" rowGap="xs">
+          <Text size="footnote" color="warning">
+            {r.etat === 'fermee'
+              ? `Sa revue Plannotator n'est plus ouverte : fermée sans décision le ${r.quand}.`
+              : `Sa revue Plannotator n'est plus ouverte : interrompue sans décision, lancée le ${r.quand}.`}
+          </Text>
+          <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} rowGap="xs">
+            {enAttente ? (
+              <Text size="footnote" dimColor>
+                {`Réouverture demandée à ${heureMinute(demande)}`}
+              </Text>
+            ) : (
+              puce(`rouvrir-${s.id}`, 'Faire rouvrir la revue', () =>
+                rouvrir($, s, data.moi?.id ?? '', consignes.rouvrir ?? CONSIGNES_DEFAUT.rouvrir),
+              )
+            )}
+            {plusTard(s)}
+          </Box>
+        </Box>
+      )
+    }
+
     // Under a session that asked something: the answers, one press each; then
     // what was sent, until the session moves again.
     const reponsesSession = (s: Session): JSX.Element | null => {
       if (s.etat !== 'attend toi' || attendSaPr(s)) return null
+      if (s.revues?.length) return revuesSession(s, s.revues)
+      if (s.revueFermee) return revuePerdue(s, s.revueFermee)
       const r = (v.repondu ?? {})[s.id]
       if (r && r.activite === (s.activite ?? 0)) {
         return (
@@ -1418,7 +1552,13 @@ export const register: Register = on => {
       // recommandation » is only offered when there is one to read.
       const f = (fichesPretes ?? {})[s.id]
       const reco = recoDe(s, f && f.etat === 'pret' && f.activite === s.activite ? f.texte : undefined)
-      const mots = (data.reponses ?? REPONSES_DEFAUT).map((mot, i) => ({ mot, i })).filter(m => reco || !SUIT_LA_RECO.test(m.mot))
+      // The answers the session offered itself come first, as they are: the
+      // first one is already its recommendation.
+      const siennes = (s.choix ?? []).filter(Boolean)
+      const mots = siennes.length
+        ? siennes.map((mot, i) => ({ mot, i }))
+        : (data.reponses ?? REPONSES_DEFAUT).map((mot, i) => ({ mot, i })).filter(m => reco || !SUIT_LA_RECO.test(m.mot))
+      const direct = aQuestionDirecte(s)
       return (
         <Box flexDirection="column" rowGap="xs">
           {echec ? (
@@ -1429,15 +1569,28 @@ export const register: Register = on => {
           <Text key={`reco-${s.id}`} size="footnote" dimColor={!reco}>
             {reco ? `Sa reco : ${reco}` : 'Sa reco : aucune donnée'}
           </Text>
-          <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} rowGap="xs">
-            <Text dimColor size="footnote">
-              Répondre :
-            </Text>
-            {mots.map(m => puce(`rep-${s.id}-${m.i}`, m.mot, () => repondre($, s, m.mot, reco, data.moi?.id ?? '', consignes.relais)))}
-            {notesAFaire.some(a => a.session === s.id)
-              ? null
-              : puce(`plus-tard-${s.id}`, '+ À faire', () => ajouterAFaire($, { texte: s.titre, detail: s.detail, session: s.id }))}
-          </Box>
+          {direct ? (
+            <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} rowGap="xs">
+              <Text dimColor size="footnote">
+                Répondre dans la session :
+              </Text>
+              {puce(`ouvrir-session-${s.id}`, `Ouvrir la session ${G.ouvrir}`, () => $.process.run(['/usr/bin/open', lienSession(s.id)]))}
+              {plusTard(s)}
+            </Box>
+          ) : (
+            <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} rowGap="xs">
+              <Text dimColor size="footnote">
+                Répondre :
+              </Text>
+              {mots.map(m =>
+                puce(`rep-${s.id}-${m.i}`, m.mot, () =>
+                  // A label of the session's own is sent as it is, with no recommendation quoted after it.
+                  repondre($, s, m.mot, siennes.length ? '' : reco, data.moi?.id ?? '', consignes.relais),
+                ),
+              )}
+              {plusTard(s)}
+            </Box>
+          )}
         </Box>
       )
     }
@@ -1500,12 +1653,13 @@ export const register: Register = on => {
           {parts.date || '—'}
         </Text>
       )
-      // What the session asks, under its title: plain size, so it reads.
+      // What the session asks, under its title: plain size, so it reads, and
+      // whole, on as many lines as it takes.
       const demande = (retrait: number) =>
         parts.detail ? (
-          <Box paddingLeft={retrait} overflow="hidden">
-            <Text dimColor wrap="truncate-end">
-              {`${G.suite} ${couper(parts.detail, lettres(W - retrait - 5))}`}
+          <Box paddingLeft={retrait} flexShrink={1}>
+            <Text dimColor wrap="wrap">
+              {`${G.suite} ${parts.detail}`}
             </Text>
           </Box>
         ) : null
@@ -1635,77 +1789,29 @@ export const register: Register = on => {
       </Box>
     )
 
-    // « À valider »: the Plannotator reviews that are open, one row each: what
-    // it is, which session asked, what it decides. « Ouvrir » brings its page
-    // back; « Je valide » only sends the person's words to Claude, here.
-    const revues = data.revues ?? []
-    const ligneRevue = (r: Revue) => {
-      const cle = `valider-${r.port}`
-      const envoye = (v.ouverts ?? []).includes(`valide-${r.port}`)
-      const demande = (v.ouverts ?? []).includes(cle)
-      const basculer = (quoi: string) =>
-        update($, vue, (x: Vue) => {
-          const o = x.ouverts ?? []
-          return { ...VUE_DEFAUT, ...x, ouverts: o.includes(quoi) ? o.filter(i => i !== quoi) : [...o, quoi] }
-        })
-      return (
-        <Box key={`revue-${r.port}`} flexDirection="column" rowGap="xs" paddingX={1}>
-          <Text>
-            <Text weight="semibold">{r.type}</Text>
-            {r.session ? ` · ${r.session}` : ''}
-          </Text>
-          <Text size="footnote">{r.phrase}</Text>
-          <Box flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={1} rowGap="xs">
-            {puce(`ouvrir-revue-${r.port}`, `Ouvrir ${G.ouvrir}`, () => $.process.run(['/usr/bin/open', r.url]))}
-            {envoye ? (
-              <Text size="footnote" color="success">
-                Validation envoyée à Claude
-              </Text>
-            ) : demande ? (
-              <>
-                <Button
-                  key={`valider-confirmer-${r.port}`}
-                  variant="primary"
-                  label="Oui, je valide"
-                  onPress={async () => {
-                    await update($, vue, (x: Vue) => {
-                      const o = (x.ouverts ?? []).filter(i => i !== cle)
-                      return { ...VUE_DEFAUT, ...x, ouverts: [...o, `valide-${r.port}`] }
-                    })
-                    await envoyer(
-                      $,
-                      remplir(consignes.valider, { type: r.type, session: r.session || 'inconnue', port: r.port, cible: r.cible, url: r.url }),
-                      `ta validation de la revue (port ${r.port})`,
-                    )
-                  }}
-                />
-                <Button key={`valider-annuler-${r.port}`} plain label="Annuler" onPress={() => void basculer(cle)} />
-              </>
-            ) : (
-              puce(cle, 'Je valide…', () => basculer(cle))
-            )}
-            <Text size="footnote" dimColor>{`port ${r.port}`}</Text>
+    // The open reviews that no session's row shows (its session is unknown,
+    // not listed, or the one that shows the pane): at the head of « À toi ».
+    const blocRevues = () => (
+      <Box key="revues-seules" flexDirection="column" rowGap={1} paddingX={1}>
+        {revues.map(r => (
+          <Box key={`revue-seule-${r.port}`} flexDirection="column" rowGap="xs">
+            <Text>
+              <Text weight="semibold">{r.type}</Text>
+              {` · ${r.session || 'session inconnue'}`}
+            </Text>
+            {r.titre || r.cible ? <Text size="footnote">{r.titre || r.cible}</Text> : null}
+            <Box flexDirection="row">{ouvrirRevue(r)}</Box>
           </Box>
-        </Box>
-      )
-    }
-    const blocValider = () =>
-      revues.length === 0 ? null : (
-        <Box key="groupe-valider" flexDirection="column">
-          <Box flexDirection="row" alignItems="center" gap={1} paddingX={1} backgroundColor={terminal ? undefined : pal.bande}>
-            <Text weight="bold">À VALIDER</Text>
-            <Text dimColor>{`${revues.length} · revues Plannotator ouvertes`}</Text>
-          </Box>
-          <Box flexDirection="column" rowGap={1} paddingY="xs">
-            {revues.map(ligneRevue)}
-          </Box>
-        </Box>
-      )
+        ))}
+      </Box>
+    )
 
     const groupe = (g: DefGroupe) => {
       const rangs = duGroupe(g.cle)
       const plie = (v.replies ?? []).includes(g.cle)
       const notes = g.cle === 'tete' ? notesAFaire.length : 0
+      const seules = g.cle === 'toi' ? revues.length : 0
+      const nombre = rangs.length + seules
       return (
         <Box key={`groupe-${g.cle}`} flexDirection="column">
           <Box
@@ -1717,9 +1823,9 @@ export const register: Register = on => {
           >
             <Text weight="bold">{g.nom.toUpperCase()}</Text>
             <Text dimColor>
-              {rangs.length > 0 ? `${rangs.length} · ${aideGroupe(g)}` : notes > 0 ? `${notes} à faire` : "rien ne t'attend"}
+              {nombre > 0 ? `${nombre} · ${aideGroupe(g)}` : notes > 0 ? `${notes} à faire` : "rien ne t'attend"}
             </Text>
-            {rangs.length > 0 || notes > 0 ? (
+            {nombre > 0 || notes > 0 ? (
               <>
                 <Box flexGrow={1} />
                 <Button
@@ -1738,6 +1844,7 @@ export const register: Register = on => {
               </>
             ) : null}
           </Box>
+          {seules > 0 && !plie ? <Box paddingY="xs">{blocRevues()}</Box> : null}
           {rangs.length > 0 && !plie ? (
             <Box flexDirection="column" rowGap="xs" paddingY="xs">
               {rangs.map(ligne)}
@@ -1924,10 +2031,8 @@ export const register: Register = on => {
               <Text dimColor>PR : chargement…</Text>
             </Box>
           ) : null}
-          {groupes.filter(g => g.cle === 'tete').map(groupe)}
-          {blocValider()}
-          {groupes.filter(g => g.cle !== 'tete').map(groupe)}
-          {toutes.length === 0 ? (
+          {groupes.map(groupe)}
+          {toutes.length === 0 && revues.length === 0 ? (
             <Box paddingX={1}>
               <Text dimColor>Aucune session active, aucune PR ouverte.</Text>
             </Box>

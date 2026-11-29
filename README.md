@@ -22,7 +22,9 @@ Contributions welcome: open an issue, or a pull request with the tests passing (
 
 ## Ce qu'il montre
 
-- **Trois groupes**, sessions et PR mélangées : « À toi » (une session t'attend ou est à relire, une PR est prête), « En cours », « Bloqué » (CI rouge, conflit, contrôle manquant). Un quatrième, « Terminé ou ancien », s'ouvre à la demande.
+- **Trois groupes**, sessions et PR mélangées : « À toi » (une revue Plannotator attend ta décision, une session t'attend ou est à relire, une PR est prête), « En cours », « Bloqué » (CI rouge, conflit, contrôle manquant). Un quatrième, « Terminé ou ancien », s'ouvre à la demande.
+- **Sous une session qui t'attend** : sa question en entier, puis ce que tu peux y faire. Une revue Plannotator ouverte s'affiche sur la ligne de sa session, avec « Ouvrir dans Plannotator ». Une revue fermée sans décision le dit, avec « Faire rouvrir la revue ». Une question qui demande un merge, un push ou un accord se répond dans la session : le panneau propose seulement de l'ouvrir. Sinon, les réponses que la session a proposées, ou celles des réglages, en un clic.
+- **Sous une PR en conflit** : « Résoudre le conflit », ou « sa session y travaille » quand la session qui a ouvert la PR s'en occupe déjà.
 - **Trois colonnes** : l'état (une pastille de couleur), le titre, la date et l'heure. Un clic sur un en-tête trie les lignes à l'intérieur de chaque groupe.
 - **Sur chaque ligne** : ▶ tester la PR en local, ↗ ouvrir la PR ou la session, ☐ cocher la PR pour un merge groupé.
 - **Dessous** : tes tâches répétitives et tes serveurs locaux, en boutons, puis l'espace disque.
@@ -80,12 +82,13 @@ Au premier lancement, le panneau pose `~/.claude/agent-cockpit/config.json`. Le 
 | `rafraichirSecondes`, `prsSecondes` | Le rythme : les sessions et les serveurs toutes les 30 s, GitHub toutes les 90 s. |
 | `taches` | Tes boutons : `court` (le texte du bouton), `libelle` (son nom complet) et `texte` (la consigne envoyée à Claude). |
 | `piles` | Les serveurs locaux à toujours montrer : `nom`, `port`, et soit `lanceur` (son nom dans `~/.claude/launch.json`), soit `dossier` et `commande`. Ceux de `launch.json` qui tournent s'ajoutent tout seuls. |
-| `consignes` | Pour réécrire ce que les boutons demandent à Claude : `tester`, `merger`, `lancer`, `ok`, `valider`, `relais` et `conflit`. |
+| `consignes` | Pour réécrire ce que les boutons demandent à Claude : `tester`, `merger`, `lancer`, `ok`, `relais`, `conflit` et `rouvrir`. |
 | `suivre` | Des débuts de titre, par exemple `["MVP"]`. Une session dont le titre commence ainsi reste visible une fois terminée, même archivée, dans un groupe « Suivi ». Elle est aussi listée dans son propre panneau. |
 | `epingles` | Des sessions à garder tout en haut du tableau, sous un surnom : `[{ "titre": "début du titre", "nom": "Surnom" }]`. |
 | *(fichier `a-faire.json`)* | À côté des réglages : ta liste « À faire (N) », montrée dans le groupe épinglé. `[{ "id": "t1", "texte": "…", "detail": "…", "pour": "AAAA-MM-JJ", "session": "local_…" }]`. Tu l'alimentes par « + À faire » sous une session qui t'attend, par `/cockpit afaire <texte>`, ou en demandant à Claude d'y écrire ; « ✓ » retire une ligne. |
-| `plannotator` | Les revues Plannotator ouvertes (plan à valider, relecture avant commit, document à annoter) s'affichent dans un groupe « À valider » : la session qui l'a lancée, ce que ça décide, « Ouvrir » et « Je valide ». Son dossier de données est trouvé tout seul ; donne un chemin pour en changer, ou `false` pour couper ce groupe. « Je valide » envoie seulement ta phrase à Claude (`consignes.valider`). |
-| `reponses` | Les réponses proposées sous une session qui t'a posé une question (par défaut : Oui, Non, Suis ta recommandation). Un clic envoie la réponse à cette session si elle tourne ; sinon elle part, comme ton propre message, dans la session qui affiche le panneau, qui la transmet (`consignes.relais`). Un envoi raté reste écrit en rouge sous la session. |
+| `plannotator` | Les revues Plannotator ouvertes (plan à valider, relecture avant commit, document à annoter) s'affichent sur la ligne de la session qui les a lancées, avec l'état « À valider » en tête de « À toi » : ce qui est relu (le titre du document, sinon son nom) et « Ouvrir dans Plannotator », qui rouvre la page de la revue. Une revue dont la session n'est pas listée s'affiche seule en tête de « À toi ». Quand la dernière revue d'une session s'est fermée ou arrêtée sans décision, sa ligne le dit, avec « Faire rouvrir la revue » : ce bouton demande seulement à la session de la rouvrir à l'identique (`consignes.rouvrir`). La décision se prend toujours dans Plannotator. Son dossier de données est trouvé tout seul ; donne un chemin pour en changer, ou `false` pour ne plus lire les revues. |
+| `reponses` | Les réponses proposées sous une session qui t'a posé une question (par défaut : Oui, Non, Suis ta recommandation). Quand la session a proposé ses propres réponses, ce sont elles qui s'affichent, dans son ordre. Un clic envoie la réponse à cette session si elle tourne ; sinon elle part, comme ton propre message, dans la session qui affiche le panneau, qui la transmet (`consignes.relais`). Un envoi raté reste écrit en rouge sous la session. |
+| `accordsDirects` | Des débuts de mots. Une question qui en contient un (au début d'un mot, majuscules ou non) demande un accord : elle se répond dans la session, et le panneau propose seulement de l'ouvrir. Par défaut : `merg`, `fusionn`, `push`, `pouss`, `commit`, `déploi`, `deploy`, `publie`, `publica`, `publish`, `supprim`, `delet`, `étiquette`, `label`, `release`, `production`, `en prod`, `vers prod`. Ta liste remplace celle-ci ; la valeur de `labelOk` s'y ajoute toujours. `false` ou `[]` coupe la règle. |
 | `qct` | Le chemin d'un script de résumé (voir plus bas), ou `false` pour s'en passer. |
 
 Un exemple (voir aussi `config.example.json`) :
@@ -114,6 +117,7 @@ Une consigne est un texte à trous. Le panneau remplit les trous puis envoie le 
 - `lancer` : `{nom}`, `{port}` et `{detail}` (comment démarrer la pile).
 - `conflit` : `{numero}`, `{titre}`, `{branche}` et `{base}`. Sous une PR en conflit, « Résoudre le conflit » l'envoie à la session qui a ouvert la PR si elle tourne, sinon à la session du panneau. Aucun merge n'est proposé tant que le conflit est là.
 - `relais` : `{session}`, `{id}`, `{question}` et `{mot}`. C'est le message qui part dans la session du panneau quand la session visée ne tourne pas.
+- `rouvrir` : `{type}` (le type de la revue) et `{cible}` (ce qui était relu, ou « le même document »). C'est la demande de « Faire rouvrir la revue », envoyée à la session si elle tourne, sinon à la session du panneau, qui la transmet.
 - `ok` : `{label}`, `{numero}`, `{titre}` et `{fichiers}` (les tests que la garde signale). C'est la demande du bouton qui apparaît sous une PR « OK à poser », quand `labelOk` est réglé : il demande d'abord confirmation, puis demande à Claude de poser le label, jamais de merger.
 
 ```json

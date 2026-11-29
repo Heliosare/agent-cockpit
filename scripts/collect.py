@@ -14,6 +14,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -229,27 +230,56 @@ def message_de_la_personne(ligne, blocs):
     return any(x and not x.startswith(INJECTE) for x in textes)
 
 
-def derniere_demande(d, transcriptions=None, octets=1048576, encore=True):
+def fin_de_transcription(chemin, octets, lus=None):
+    """Les lignes de la fin d'une transcription (`octets` depuis la fin), ou None si illisible.
+    `lus` : ce qui a déjà été lu pendant ce passage, pour ne lire chaque fichier qu'une fois."""
+    cle = (chemin, octets)
+    if lus is not None and cle in lus:
+        return lus[cle]
+    try:
+        with open(chemin, "rb") as f:
+            f.seek(0, 2)
+            taille = f.tell()
+            f.seek(max(0, taille - octets))
+            lignes = f.read().decode("utf-8", "replace").splitlines()
+    except Exception:
+        lignes = None
+    if lus is not None:
+        lus[cle] = lignes
+    return lignes
+
+
+def chemins_de(d, transcriptions=None):
+    cli = d.get("cliSessionId")
+    if not cli:
+        return []
+    return transcriptions(cli) if transcriptions else glob.glob(os.path.join(HOME, ".claude", "projects", "*", f"{cli}.jsonl"))
+
+
+def reponses_proposees(entree):
+    """Les réponses qu'une session propose avec sa question : les boutons qui ont un libellé et ne
+    sont pas un bouton d'app (pas de champ « action »), dans l'ordre ; le premier est sa recommandation."""
+    actions = entree.get("actions")
+    if not isinstance(actions, list):
+        return []
+    return [str(a.get("label")).strip() for a in actions
+            if isinstance(a, dict) and not a.get("action") and str(a.get("label") or "").strip()]
+
+
+def derniere_demande(d, transcriptions=None, octets=1048576, encore=True, lus=None):
     """La question que la session a laissée à la personne à la fin de son dernier tour (son dernier
     « wrap_up » avec une question ou marqué bloquant), ou "" : s'il n'y en a pas, ou si un message est
     arrivé de la personne depuis. Lu dans la fin de la transcription, pour quand le résumé de l'app n'est plus à jour.
-    Rend (question, recommandation) : la recommandation est le premier bouton proposé avec la question,
-    celui que la session met en avant, ou "".
+    Rend (question, recommandation, réponses proposées) : la recommandation est le premier bouton
+    proposé avec la question, celui que la session met en avant, ou "" ; les réponses proposées sont
+    ses boutons à libellé (voir `reponses_proposees`).
     `encore` : le résumé de l'app dit-il qu'elle attend toujours ? Sinon, une session qui a reparlé
     depuis sa question (un tour de plus, après un message qui n'est pas de la personne) sans la
     reposer ne l'attend plus : elle a dit autre chose depuis."""
-    cli = d.get("cliSessionId")
-    if not cli:
-        return "", ""
-    chemins = transcriptions(cli) if transcriptions else glob.glob(os.path.join(HOME, ".claude", "projects", "*", f"{cli}.jsonl"))
-    for chemin in chemins:
-        try:
-            with open(chemin, "rb") as f:
-                f.seek(0, 2)
-                taille = f.tell()
-                f.seek(max(0, taille - octets))
-                lignes = f.read().decode("utf-8", "replace").splitlines()
-        except Exception:
+    rien = ("", "", [])
+    for chemin in chemins_de(d, transcriptions):
+        lignes = fin_de_transcription(chemin, octets, lus)
+        if lignes is None:
             continue
         # En remontant : la session a-t-elle écrit quelque chose, puis a-t-elle reparlé après
         # un message reçu (d'une autre session, d'une tâche) depuis sa question ?
@@ -266,7 +296,7 @@ def derniere_demande(d, transcriptions=None, octets=1048576, encore=True):
                 blocs = c if isinstance(c, list) else [{"type": "text", "text": c or ""}]
                 # Un message de la personne après la question : elle n'attend plus.
                 if message_de_la_personne(x, blocs):
-                    return "", ""
+                    return rien
                 if texte_vu and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocs):
                     reparle = True
             elif x.get("type") == "assistant" and isinstance(c, list):
@@ -274,13 +304,14 @@ def derniere_demande(d, transcriptions=None, octets=1048576, encore=True):
                     if isinstance(b, dict) and b.get("type") == "tool_use" and str(b.get("name") or "").endswith("wrap_up"):
                         e = b.get("input") or {}
                         if (e.get("ask") or e.get("blocked")) and reparle and not encore:
-                            return "", ""
+                            return rien
                         if e.get("ask") or e.get("blocked"):
-                            return str(e.get("ask") or e.get("recap") or "elle attend ta réponse"), premier_bouton(e)
-                        return "", ""
+                            return (str(e.get("ask") or e.get("recap") or "elle attend ta réponse"), premier_bouton(e),
+                                    reponses_proposees(e))
+                        return rien
                 if any(isinstance(b, dict) and b.get("type") == "text" and str(b.get("text") or "").strip() for b in c):
                     texte_vu = True
-    return "", ""
+    return rien
 
 
 PARLE_DE_MERGE = re.compile(r"merg|fusion", re.I)
@@ -298,8 +329,189 @@ def question_encore_ouverte(resume, propres):
     return any(n not in siennes for n in citees)
 
 
-def classer_session(d, now, transcriptions=None):
-    """Une session de l'app -> ce que le panneau en montre (champs choisis, jamais le fichier brut)."""
+# Une commande qui ouvre une revue Plannotator (et pas « plannotator sessions », ni une aide).
+LANCE_REVUE = re.compile(r"(?:^|[\s;&|(])plannotator\s+(annotate-last|annotate|review|last)\b")
+DECISION = re.compile(r'"decision"\s*:\s*"(approved|annotated|dismissed)"')
+# L'accusé d'une commande lancée en tâche de fond : son identifiant et son fichier de sortie.
+ACCUSE_FOND = re.compile(r"with ID:\s*([\w-]+)\.?(?:\s*Output is being written to:\s*(\S+?\.output))?")
+# Les options de Plannotator qui prennent une valeur : celle-ci n'est pas ce qui est relu.
+OPTIONS_A_VALEUR = {"--title", "--result-file", "--browser", "--base", "--diff-type", "--patch-file"}
+# Un texte qui parle de la revue Plannotator : son nom, ou le bouton « Approve » (le mot entier, avec
+# sa majuscule). « relecture », « review » ou « approved » se lisent aussi à propos d'une PR.
+PARLE_DE_REVUE = re.compile(r"(?i:plannotator)|\bApprove\b")
+
+
+def lancement_revue(commande):
+    """Une commande Bash qui ouvre une revue -> (type, cible), ou None."""
+    m = LANCE_REVUE.search(commande or "")
+    if not m or "--help" in commande:
+        return None
+    if m.group(1) == "review":
+        return "Relecture avant commit", ""
+    cible = ""
+    if m.group(1) == "annotate":
+        reste = commande[m.end():]
+        try:
+            mots = shlex.split(reste)
+        except ValueError:
+            mots = reste.split()
+        sauter = False
+        for mot in mots:
+            if sauter:
+                sauter = False
+                continue
+            # La commande s'arrête là (enchaînement, tube, redirection).
+            if mot.startswith(("&", "|", ";", ">", "<")):
+                break
+            if mot in OPTIONS_A_VALEUR:
+                sauter = True
+                continue
+            if mot and not mot.startswith("-"):
+                cible = os.path.basename(mot.rstrip(";&|").rstrip("/"))
+                break
+    return "Document à annoter", cible
+
+
+def textes_du_resultat(b):
+    c = b.get("content")
+    if isinstance(c, list):
+        return " ".join(str(x.get("text") or "") for x in c if isinstance(x, dict))
+    return str(c or "")
+
+
+def derniere_revue(d, transcriptions=None, octets=1048576, lus=None):
+    """La dernière revue Plannotator lancée par la session, quand elle s'est terminée sans décision :
+    {"etat": "fermee" | "interrompue", "quand": ms, "type", "cible", "enParle"}, sinon None.
+    « fermee » : Plannotator a rendu « dismissed » (dernier onglet fermé), lu dans le retour de la revue
+    ou dans un outil qui lit sa sortie ; « quand » est l'heure de ce retour. « interrompue » : la tâche
+    de fond s'est arrêtée sans finir, ou aucun retour n'est jamais arrivé ; « quand » est l'heure du
+    lancement. Une tâche de fond arrêtée par la session elle-même (TaskStop, KillShell…) : elle a
+    fermé sa revue, plus rien n'est attendu.
+    « enParle » : le dernier « wrap_up » de la session depuis le lancement parle-t-il de la revue ?
+    None s'il n'y en a pas eu."""
+    for chemin in chemins_de(d, transcriptions):
+        lignes = fin_de_transcription(chemin, octets, lus)
+        if not lignes or not any("plannotator" in l for l in lignes):
+            continue
+        lance = None
+        for ligne in lignes:
+            if '"user"' not in ligne and '"assistant"' not in ligne and "<task-notification" not in ligne:
+                continue
+            suivis = lance["suivis"] if lance else ()
+            # Seules les lignes qui peuvent compter sont décodées.
+            if '"assistant"' in ligne and '"tool_use"' in ligne and (
+                    "plannotator" in ligne or (lance and "wrap_up" in ligne)
+                    or any(v and v in ligne for v in (lance or {}).get("traces", ()))):
+                pass
+            elif '"user"' in ligne and '"tool_result"' not in ligne:
+                pass
+            elif lance and any(i and i in ligne for i in suivis):
+                pass
+            else:
+                continue
+            try:
+                x = json.loads(ligne)
+            except Exception:
+                continue
+            quand = iso_ms(x.get("timestamp") or "")
+            c = (x.get("message") or {}).get("content")
+            if x.get("type") == "assistant" and isinstance(c, list):
+                for b in c:
+                    if not isinstance(b, dict) or b.get("type") != "tool_use":
+                        continue
+                    entree = b.get("input") or {}
+                    nom = str(b.get("name") or "")
+                    revue = lancement_revue(str(entree.get("command") or "")) if nom == "Bash" else None
+                    if revue:
+                        lance = {"id": b.get("id"), "quand": quand, "type": revue[0], "cible": revue[1],
+                                 "etat": "attente", "retour": False, "traces": [], "tache": "", "suivis": {b.get("id")},
+                                 "fin": 0, "parle": None}
+                    elif lance and nom.endswith("wrap_up"):
+                        # Ce que la session a dit depuis le lancement : parle-t-elle encore de la revue ?
+                        dit = f"{entree.get('ask') or ''} {entree.get('recap') or ''}"
+                        lance["parle"] = bool(PARLE_DE_REVUE.search(dit))
+                    elif lance and lance["tache"] and ("Stop" in nom or "Kill" in nom) and lance["tache"] in json.dumps(entree):
+                        # Elle a arrêté elle-même la tâche de sa revue : plus rien n'est attendu.
+                        lance["retour"] = True
+                        if lance["etat"] in ("attente", "rendue"):
+                            lance["etat"] = "fini"
+                    elif lance and any(v and v in json.dumps(entree) for v in lance["traces"]):
+                        # Un outil qui lit la sortie de la tâche de fond : son résultat peut porter la décision.
+                        lance["suivis"].add(b.get("id"))
+                continue
+            if not lance and x.get("type") != "user":
+                continue
+            blocs = c if isinstance(c, list) else [{"type": "text", "text": c or ""}]
+            if x.get("type") == "user" and message_de_la_personne(x, blocs):
+                lance = None
+                continue
+            if not lance:
+                continue
+            # La notification de fin de la tâche de fond du lancement, où qu'elle soit.
+            if "<task-notification" in ligne and lance["id"] in ligne and x.get("type") != "assistant":
+                statut = re.search(r"<status>([^<\\]+)</status>", ligne)
+                lance["retour"] = True
+                if lance["etat"] == "attente":
+                    lance["etat"] = "rendue" if statut and statut.group(1) == "completed" else "interrompue"
+                continue
+            for b in blocs:
+                if not isinstance(b, dict) or b.get("type") != "tool_result" or b.get("tool_use_id") not in lance["suivis"]:
+                    continue
+                texte = textes_du_resultat(b)
+                if b.get("tool_use_id") == lance["id"]:
+                    if "running in background" in texte:
+                        # Lancée en tâche de fond : ce n'est qu'un accusé, la revue attend toujours.
+                        accuse = ACCUSE_FOND.search(texte)
+                        lance["traces"] = [v for v in accuse.groups() if v] if accuse else []
+                        lance["tache"] = accuse.group(1) if accuse else ""
+                        continue
+                    lance["retour"] = True
+                m = DECISION.search(texte)
+                if lance["etat"] not in ("attente", "rendue"):
+                    continue
+                if m and m.group(1) == "dismissed":
+                    lance["etat"], lance["fin"] = "fermee", quand
+                elif m or b.get("tool_use_id") == lance["id"]:
+                    lance["etat"] = "fini"
+        if not lance:
+            return None
+        sortie = {"type": lance["type"], "cible": lance["cible"], "enParle": lance["parle"]}
+        if lance["etat"] == "fermee":
+            return {"etat": "fermee", "quand": lance["fin"], **sortie}
+        if lance["etat"] == "interrompue" or (lance["etat"] == "attente" and not lance["retour"]):
+            return {"etat": "interrompue", "quand": lance["quand"], **sortie}
+        return None
+    return None
+
+
+ACCORDS_DEFAUT = ["merg", "fusionn", "push", "pouss", "commit", "déploi", "deploy", "publie", "publica", "publish",
+                  "supprim", "delet", "étiquette", "label", "release", "production", "en prod", "vers prod"]
+
+
+def mots_accord(cfg):
+    """Les débuts de mots qui font d'une question une demande d'accord (réglage « accordsDirects »),
+    plus le label d'accord (« labelOk ») ; `false` ou une liste vide coupe la règle."""
+    regle = cfg.get("accordsDirects", ACCORDS_DEFAUT)
+    if regle is False or (isinstance(regle, list) and not regle):
+        return []
+    mots = [str(m) for m in regle if str(m).strip()] if isinstance(regle, list) else list(ACCORDS_DEFAUT)
+    label = str(cfg.get("labelOk") or "").strip()
+    return mots + [label] if label else mots
+
+
+def demande_un_accord(textes, mots):
+    """Un de ces textes contient-il un de ces débuts de mot, au début d'un mot, sans tenir compte de la casse ?"""
+    if not mots:
+        return False
+    motif = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(m.strip()) for m in mots if m.strip()) + ")", re.I)
+    return any(motif.search(t or "") for t in textes)
+
+
+def classer_session(d, now, transcriptions=None, revues=None, accords=(), avec_revues=True):
+    """Une session de l'app -> ce que le panneau en montre (champs choisis, jamais le fichier brut).
+    `revues` : les revues Plannotator ouvertes par cette session. `accords` : les débuts de mots
+    d'une question qui demande un accord (voir `mots_accord`). `avec_revues` : les revues ouvertes
+    sont-elles lues ? Sans elles, rien ne dit qu'une revue n'est plus ouverte."""
     act = d.get("lastActivityAt") or 0
     edge = d.get("lastTurnEdgeAt") or 0
     s = d.get("postTurnSummary") or {}
@@ -326,22 +538,46 @@ def classer_session(d, now, transcriptions=None):
     livree = bool(propres) and all((p.get("state") or "").upper() in LIVREES for p in propres)
     # Son dernier tour s'est fini sur une question à la personne, il y a moins de trois jours : elle
     # attend, même si le résumé de l'app n'est plus à jour et même si ses PR sont mergées.
-    demande, reco = "", ""
+    demande, reco, choix = "", "", []
+    # Le passage ne lit chaque fin de transcription qu'une fois.
+    lus = {}
     # Des tâches de fond qui tournent ne cachent pas une question : seul son propre tour en cours le fait.
     actif = act > edge + 1500 and now - act < 15 * 60 * 1000
     tour_fini = etat != "travaille" or (not actif and not tour_en_cours(d, now, transcriptions, fond=False))
     if tour_fini and act and now - act < 3 * JOUR:
         # Résumé de l'app à jour et qui ne dit pas « bloquée » : elle n'attend plus si elle a reparlé depuis.
-        demande, reco = derniere_demande(d, transcriptions, encore=cat == "blocked" or not fresh)
+        demande, reco, choix = derniere_demande(d, transcriptions, encore=cat == "blocked" or not fresh, lus=lus)
     # Ses PR sont toutes mergées ou fermées, et la question ne portait que sur elles : réglée.
     reglee = bool(demande) and livree and not question_encore_ouverte(demande, propres)
     if reglee:
-        demande, reco = "", ""
+        demande, reco, choix = "", "", []
     if demande:
         etat, raison = "attend toi", f"son dernier tour s'est fini sur une question pour toi{depuis}"
     elif livree and etat in ("attend toi", "à relire", "inactif") and not (
             not reglee and cat == "blocked" and act and now - act < 3 * JOUR and question_encore_ouverte(s, propres)):
         etat, raison = "fini", "ses PR sont toutes mergées ou fermées"
+    question = demande or (str(s.get("needs_action") or s.get("status_detail") or "") if fresh else "")
+    plus = {}
+    if revues:
+        # Une revue ouverte attend la décision de la personne, même si la session paraît travailler
+        # (la revue tourne en tâche de fond).
+        etat, raison = "attend toi", "elle a ouvert une revue Plannotator et attend ta décision"
+        plus["revues"] = [{k: r.get(k) for k in ("port", "url", "type", "titre", "cible")} for r in revues]
+    elif avec_revues and tour_fini and etat != "fini" and act and now - act < 14 * JOUR:
+        fermee = derniere_revue(d, transcriptions, lus=lus)
+        # Interrompue sans aucun retour : Plannotator met un instant à écrire le fichier de sa revue.
+        if fermee and fermee["etat"] == "interrompue" and now - fermee["quand"] <= 60_000:
+            fermee = None
+        # Gardée seulement si la session en parle : son dernier « wrap_up » depuis le lancement,
+        # sinon sa question.
+        if fermee and (fermee["enParle"] if fermee["enParle"] is not None else PARLE_DE_REVUE.search(question)):
+            etat = "attend toi"
+            raison = "sa revue Plannotator s'est " + ("fermée" if fermee["etat"] == "fermee" else "arrêtée") + " sans décision"
+            plus["revueFermee"] = {"etat": fermee["etat"], "quand": date_courte(fermee["quand"]).replace(" ", " à ", 1),
+                                   "type": fermee["type"], "cible": fermee["cible"][:80]}
+    if etat == "attend toi" and not plus:
+        # Merger, pousser, poser un accord : cela se répond dans la session, pas d'un clic.
+        plus["direct"] = demande_un_accord([question, reco, *choix], accords)
     return {
         "id": d.get("sessionId"),
         # L'identifiant Claude de la session : ce que « qct » attend pour la résumer.
@@ -350,9 +586,11 @@ def classer_session(d, now, transcriptions=None):
         "etat": etat,
         # Pourquoi cet état : ce que le panneau dit au survol de la pastille.
         "raison": raison,
-        "detail": masque(demande[:140]) if demande else (masque((s.get("needs_action") or s.get("status_detail") or "")[:140]) if fresh else ""),
+        "detail": masque(question[:300]),
         # Ce que la session recommande de répondre à sa question (le premier bouton qu'elle proposait).
         "reco": masque(reco[:80]),
+        # Les réponses qu'elle propose avec sa question, dans l'ordre (la première est sa recommandation).
+        "choix": [masque(c[:60]) for c in choix[:4]],
         # Ses propres PR sont toutes mergées ou fermées : les merger, c'était déjà valider son travail.
         "livree": livree,
         # Ses propres PR encore ouvertes : quand elle n'attend que leur merge, c'est la ligne de la PR qui compte.
@@ -363,6 +601,7 @@ def classer_session(d, now, transcriptions=None):
         "favori": bool(d.get("isStarred")),
         # La personne a-t-elle ouvert la session depuis la fin de son dernier tour ?
         "vu": bool(d.get("isArchived")) or (d.get("lastFocusedAt") or 0) >= (edge or act),
+        **plus,
     }
 
 
@@ -413,54 +652,6 @@ def vivant(pid):
         return False
 
 
-PARLE_DE_REVUE = re.compile(r"plannotator|approve|relecture|revue|review", re.I)
-
-
-def dernier_message(cli, port=0, octets=524288):
-    """Ce que Claude a écrit dans une session à propos de la revue qu'elle a ouverte, sur une ligne :
-    parmi ses derniers textes, le plus récent qui cite le port de la revue, sinon le plus récent qui
-    parle d'une revue, sinon le tout dernier ; ou ""."""
-    textes = []
-    for chemin in glob.glob(os.path.join(HOME, ".claude", "projects", "*", f"{cli}.jsonl")):
-        try:
-            with open(chemin, "rb") as f:
-                f.seek(0, 2)
-                f.seek(max(0, f.tell() - octets))
-                lignes = f.read().decode("utf-8", "replace").splitlines()
-        except Exception:
-            continue
-        for ligne in reversed(lignes):
-            if '"assistant"' not in ligne:
-                continue
-            try:
-                x = json.loads(ligne)
-            except Exception:
-                continue
-            c = (x.get("message") or {}).get("content")
-            if x.get("type") != "assistant" or x.get("isSidechain") or not isinstance(c, list):
-                continue
-            texte = " ".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text").strip()
-            if texte:
-                textes.append(" ".join(texte.split()))
-            if len(textes) >= 12:
-                break
-        if textes:
-            break
-    return choisir_message(textes, port)
-
-
-def choisir_message(textes, port=0):
-    """`textes` : du plus récent au plus ancien."""
-    if port:
-        for t in textes:
-            if re.search(rf"\b{int(port)}\b", t):
-                return t
-    for t in textes:
-        if PARLE_DE_REVUE.search(t):
-            return t
-    return textes[0] if textes else ""
-
-
 def sessions_par_cli():
     """Les sessions de l'app, par identifiant Claude."""
     connues = {}
@@ -505,12 +696,27 @@ def titre_du_fichier(chemin):
     return ""
 
 
-def revues(dossier, dossier_reglages="", en_vie=vivant, message=dernier_message, connues=sessions_par_cli):
+def titre_et_cible(target):
+    """Ce qui est relu (« target », plusieurs fichiers joints par « , ») -> (titre, cible) : le premier
+    titre « # » trouvé, dans la cible entière puis dans chaque morceau ; et le nom du premier fichier
+    ou dossier, suivi de « (+N) » quand il y en a d'autres."""
+    target = str(target or "").strip()
+    morceaux = [m.strip() for m in target.split(",") if m.strip()] if target else []
+    titre = ""
+    for chemin in [target] + (morceaux if len(morceaux) > 1 else []):
+        titre = titre_du_fichier(chemin) if chemin else ""
+        if titre:
+            break
+    cible = os.path.basename(morceaux[0].rstrip("/")) if morceaux else ""
+    if len(morceaux) > 1:
+        cible += f" (+{len(morceaux) - 1})"
+    return titre, cible
+
+
+def revues(dossier, dossier_reglages="", en_vie=vivant, connues=sessions_par_cli):
     """Les revues Plannotator ouvertes : Plannotator tient un fichier par revue (« sessions/<pid>.json »).
-    Pour chacune : son type, son adresse, la session Claude qui l'a lancée et une phrase qui dit ce
-    qu'elle décide. La phrase vient de ce qui est relu maintenant, jamais d'un résumé plus ancien que
-    la revue : le titre du document relu, sinon le dernier message de la session (elle attend la
-    décision, c'est donc ce qu'elle a écrit en ouvrant la revue), sinon le nom de ce qui est relu.
+    Pour chacune : son type, son adresse, la session Claude qui l'a lancée (« cli » : son identifiant
+    Claude, pour la rattacher à sa ligne), le titre du document relu et le nom de ce qui est relu.
     Une revue dont le processus ne tourne plus n'est pas listée."""
     if not dossier:
         return []
@@ -531,13 +737,19 @@ def revues(dossier, dossier_reglages="", en_vie=vivant, message=dernier_message,
     for x in ouvertes:
         cli = str(x.get("hostSession") or "").split(":")[-1]
         d = connues.get(cli) or {}
-        cible = os.path.basename(str(x.get("target") or "").rstrip("/"))
-        phrase = titre_du_fichier(str(x.get("target") or "")) or (message(cli, x.get("port") or 0) if cli else "") or cible
+        titre, cible = titre_et_cible(x.get("target"))
         mode = str(x.get("mode") or "")
         sortie.append({"port": x.get("port") or 0, "url": str(x["url"]), "type": TYPES_REVUE.get(mode, mode or "Revue"),
-                       "session": (d.get("title") or "")[:80], "sessionId": d.get("sessionId") or "",
-                       "phrase": masque(phrase_courte(phrase)), "cible": cible[:80]})
+                       "session": (d.get("title") or "")[:80], "sessionId": d.get("sessionId") or "", "cli": cli,
+                       "titre": masque(phrase_courte(titre, 120)), "cible": cible[:80]})
     return sortie
+
+
+def revues_sans_ligne(ouvertes, listees):
+    """Les revues qui ne sont sur la ligne d'aucune session listée (session inconnue, non listée, ou
+    celle qui affiche le panneau), sans l'identifiant Claude qui servait au rattachement."""
+    sur_une_ligne = {s.get("cli") for s in listees if s.get("revues") and s.get("cli")}
+    return [{k: v for k, v in r.items() if k != "cli"} for r in ouvertes if r.get("cli") not in sur_une_ligne]
 
 
 def est_suivie(titre, prefixes):
@@ -579,8 +791,9 @@ def surnom_epingle(titre, epingles):
     return ""
 
 
-def sessions(cli_id, suivre=(), vus=None, epingles=None):
-    """`vus` : les sessions marquées « vue » depuis le panneau, {id: activité au moment du clic}."""
+def sessions(cli_id, suivre=(), vus=None, epingles=None, ouvertes=(), accords=(), avec_revues=True):
+    """`vus` : les sessions marquées « vue » depuis le panneau, {id: activité au moment du clic}.
+    `ouvertes` : les revues Plannotator ouvertes, rattachées chacune à la ligne de sa session."""
     out, me = [], {"favori": False}
     vus = vus or {}
     now = time.time() * 1000
@@ -602,7 +815,8 @@ def sessions(cli_id, suivre=(), vus=None, epingles=None):
         # Archivée et sans activité depuis trois jours : elle a fait son temps, même suivie.
         if d.get("isArchived") and now - (d.get("lastActivityAt") or 0) > 3 * JOUR:
             continue
-        s = classer_session(d, now)
+        siennes = [r for r in ouvertes if d.get("cliSessionId") and r.get("cli") == d.get("cliSessionId")]
+        s = classer_session(d, now, revues=siennes, accords=accords, avec_revues=avec_revues)
         s["suivi"] = suivie
         if surnom:
             # Épinglée : tout en haut du tableau, sous son surnom.
@@ -619,9 +833,11 @@ def sessions(cli_id, suivre=(), vus=None, epingles=None):
         if etat_fini_non_vu(s):
             s["raison"] = "elle a fini, et tu ne l'as pas ouverte depuis"
         # Archivée : son dernier tour est du passé, même s'il finissait sur une question. Seul un
-        # travail encore en cours garde son vrai état.
-        if d.get("isArchived") and s["etat"] != "travaille":
+        # travail encore en cours, ou une revue ouverte qui attend sa décision, garde son vrai état.
+        if d.get("isArchived") and s["etat"] != "travaille" and not s.get("revues"):
             s["etat"], s["raison"] = "fini", "elle est archivée, et gardée ici parce que tu la suis"
+            s.pop("revueFermee", None)
+            s.pop("direct", None)
         out.append(s)
     rang = {"attend toi": 0, "travaille": 1, "à relire": 2, "fini": 3, "inactif": 4}
     out.sort(key=lambda x: (rang[x["etat"]], x["minutes"] if x["minutes"] is not None else 1e9))
@@ -996,13 +1212,18 @@ def main():
         vus = json.load(open(os.path.join(os.path.dirname(cfg_path), "vus.json")))
     except Exception:
         vus = {}
-    sess, me = sessions(cli_id, suivre if isinstance(suivre, list) else [suivre], vus if isinstance(vus, dict) else {}, cfg.get("epingles") if isinstance(cfg.get("epingles"), list) else [])
+    dossier_pn = dossier_plannotator(cfg)
+    ouvertes = revues(dossier_pn, os.path.dirname(cfg_path))
+    sess, me = sessions(cli_id, suivre if isinstance(suivre, list) else [suivre], vus if isinstance(vus, dict) else {},
+                        cfg.get("epingles") if isinstance(cfg.get("epingles"), list) else [], ouvertes, mots_accord(cfg),
+                        bool(dossier_pn))
     piles, autres = localhost(cfg, ports_ecoute())
     data = {"sessions": sess, "moi": me, "piles": piles, "autresPiles": autres,
             "systeme": systeme(cfg), "configErreur": cfg_err, "heure": time.strftime("%H:%M:%S"),
             "sombre": theme_sombre(), "essai": essai_actif(cfg), "qct": chemin_qct(cfg),
             "aFaire": a_faire(os.path.dirname(cfg_path)),
-            "revues": revues(dossier_plannotator(cfg), os.path.dirname(cfg_path)),
+            # Les revues ouvertes que la ligne d'aucune session ne montre.
+            "revues": revues_sans_ligne(ouvertes, sess),
             "sansRepo": not str(cfg.get("repo") or "").strip(),
             "labelOk": str(cfg.get("labelOk") or "").strip(),
             "avecGarde": bool(str(cfg.get("garde") or "").strip()),

@@ -423,30 +423,38 @@ class Classement(unittest.TestCase):
             revue(2, mode="plan")
             revue(3)  # son processus ne tourne plus : la revue est fermée
             app = lambda: {"cli-x": {"sessionId": "local_x", "title": "Ma session"}}
-            r = collect.revues(dossier, dossier, en_vie=lambda pid: pid != 3, message=lambda cli, port=0: "Le plan tient en trois étapes.", connues=app)
-            self.assertEqual((r[0]["session"], r[0]["sessionId"]), ("Ma session", "local_x"))
+            r = collect.revues(dossier, dossier, en_vie=lambda pid: pid != 3, connues=app)
+            self.assertEqual((r[0]["session"], r[0]["sessionId"], r[0]["cli"]), ("Ma session", "local_x", "cli-x"))
             self.assertEqual([(x["port"], x["type"]) for x in r], [(5001, "Relecture avant commit"), (5002, "Plan à valider")])
-            self.assertEqual(r[0]["cible"], "mon-worktree")
-            self.assertEqual(r[0]["phrase"], "Le plan tient en trois étapes.")
-            # Un document relu dit lui-même ce qu'il décide : son titre passe avant le dernier message.
+            # Un dossier relu n'a pas de titre : son nom suffit.
+            self.assertEqual((r[0]["titre"], r[0]["cible"]), ("", "mon-worktree"))
+            self.assertNotIn("phrase", r[0])
+            # Un document relu dit lui-même ce qu'il décide : son premier titre.
             doc = os.path.join(dossier, "plan.md")
             open(doc, "w").write("\n# Refonte du formulaire\n\nTexte.\n")
             revue(4, mode="annotate", target=doc)
-            r = collect.revues(dossier, dossier, en_vie=lambda pid: pid == 4, message=lambda cli, port=0: "Autre chose.", connues=app)
-            self.assertEqual((r[0]["type"], r[0]["phrase"], r[0]["cible"]), ("Document à annoter", "Refonte du formulaire", "plan.md"))
-            # Un résumé express plus ancien que la revue n'est jamais repris.
-            json.dump({"local_x": {"etat": "pret", "texte": "📌 Vieux résumé"}}, open(os.path.join(dossier, "resumes.json"), "w"))
-            r = collect.revues(dossier, dossier, en_vie=lambda pid: pid == 1, message=lambda cli, port=0: "Fusion faite, un seul conflit.", connues=app)
-            self.assertEqual(r[0]["phrase"], "Fusion faite, un seul conflit.")
-            # Sans message lisible : ce qui est relu.
-            self.assertEqual(collect.revues(dossier, dossier, en_vie=lambda pid: pid == 1, message=lambda cli, port=0: "", connues=app)[0]["phrase"], "mon-worktree")
+            r = collect.revues(dossier, dossier, en_vie=lambda pid: pid == 4, connues=app)
+            self.assertEqual((r[0]["type"], r[0]["titre"], r[0]["cible"]), ("Document à annoter", "Refonte du formulaire", "plan.md"))
+            # La cible est un nom de fichier : jamais masquée, seulement coupée à 80 caractères.
+            long = "plan_de_la_refonte_complete_du_formulaire_d_inscription_" * 2 + ".md"
+            revue(5, mode="annotate", target=os.path.join(dossier, long))
+            r = collect.revues(dossier, dossier, en_vie=lambda pid: pid == 5, connues=app)
+            self.assertEqual(r[0]["cible"], long[:80])
 
-    def test_message_qui_parle_de_la_revue(self):
-        textes = ["Les tests tournent encore.", "J'attends ton Approve.", "La revue est ouverte sur http://localhost:5123 : fusion faite.", "Vieux message."]
-        self.assertTrue(collect.choisir_message(textes, 5123).startswith("La revue est ouverte"))
-        self.assertEqual(collect.choisir_message(textes, 9999), "J'attends ton Approve.")
-        self.assertEqual(collect.choisir_message(["Rien à voir.", "Avant."]), "Rien à voir.")
-        self.assertEqual(collect.choisir_message([]), "")
+    def test_titre_et_cible_de_ce_qui_est_relu(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as dossier:
+            seul = os.path.join(dossier, "plan.md")
+            open(seul, "w").write("# Le plan\n")
+            sans = os.path.join(dossier, "notes.md")
+            open(sans, "w").write("Pas de titre.\n")
+            self.assertEqual(collect.titre_et_cible(seul), ("Le plan", "plan.md"))
+            # Plusieurs fichiers joints par « , » : le premier titre trouvé, et le nombre des autres.
+            self.assertEqual(collect.titre_et_cible(f"{sans}, {seul}"), ("Le plan", "notes.md (+1)"))
+            self.assertEqual(collect.titre_et_cible(f"{seul},{sans},{dossier}"), ("Le plan", "plan.md (+2)"))
+            # Un dossier : pas de titre.
+            self.assertEqual(collect.titre_et_cible(dossier + "/"), ("", os.path.basename(dossier)))
+            self.assertEqual(collect.titre_et_cible(""), ("", ""))
 
     def test_phrase_courte(self):
         self.assertEqual(collect.phrase_courte("## Titre : la PR #12 et mon_fichier"), "Titre : la PR #12 et mon_fichier")
@@ -508,6 +516,333 @@ class Classement(unittest.TestCase):
         self.assertEqual(collect.surnom_epingle("Chef d'orchestre", epingles), "Coordinateur")
         self.assertEqual(collect.surnom_epingle("Autre", epingles), "")
         self.assertEqual(collect.surnom_epingle("Chef", None), "")
+
+
+def iso(ms):
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def lancement(ident, commande, quand, fond=True):
+    entree = {"command": commande, **({"run_in_background": True} if fond else {})}
+    return {"type": "assistant", "timestamp": iso(quand), "message": {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": ident, "name": "Bash", "input": entree}]}}
+
+
+def outil(ident, nom, entree, quand):
+    return {"type": "assistant", "timestamp": iso(quand), "message": {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": ident, "name": nom, "input": entree}]}}
+
+
+def resultat(ident, texte, quand):
+    return {"type": "user", "timestamp": iso(quand), "message": {"content": [{"type": "tool_result", "tool_use_id": ident, "content": texte}]}}
+
+
+def sortie_de(ident):
+    return f"/tmp/essai/tasks/b{ident}.output"
+
+
+def accuse(ident, quand):
+    return resultat(ident, f"Command running in background with ID: b{ident}. Output is being written to: {sortie_de(ident)}", quand)
+
+
+def notification(ident, statut, quand):
+    return {"type": "user", "timestamp": iso(quand), "origin": {"kind": "task-notification"}, "message": {"content": [
+        {"type": "text", "text": f"<task-notification><task-id>b{ident}</task-id><tool-use-id>{ident}</tool-use-id><status>{statut}</status></task-notification>"}]}}
+
+
+PERSONNE = {"type": "user", "message": {"content": "vas-y"}}
+FIN = {"type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "…"}]}}
+FERMEE = '{"decision": "dismissed"}'
+
+
+def bilan(recap):
+    return {"type": "assistant", "message": {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "w", "name": "mcp__x__wrap_up", "input": {"recap": recap}}]}}
+
+
+EN_PARLE = bilan("Revue Plannotator ouverte, j'attends ta décision.")
+
+
+def question(ask, actions=None):
+    entree = {"recap": "…", "ask": ask, **({"actions": actions} if actions is not None else {})}
+    return {"type": "assistant", "message": {"stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "w", "name": "mcp__x__wrap_up", "input": entree}]}}
+
+
+class Revues(unittest.TestCase):
+    def setUp(self):
+        import tempfile, time as t
+        self.dossier = tempfile.TemporaryDirectory()
+        self.chemin = os.path.join(self.dossier.name, "cli.jsonl")
+        self.maintenant = int(t.time()) * 1000
+        self.trouve = lambda cli: [self.chemin]
+
+    def tearDown(self):
+        self.dossier.cleanup()
+
+    def ecrire(self, *entrees):
+        open(self.chemin, "w").write("\n".join(json.dumps(e) for e in entrees) + "\n")
+        os.utime(self.chemin, (self.maintenant / 1000 - 3600, self.maintenant / 1000 - 3600))
+
+    def revue(self, *entrees):
+        self.ecrire(*entrees)
+        return collect.derniere_revue({"cliSessionId": "cli"}, self.trouve)
+
+    def classer(self, *entrees, revues=None, cat="review_ready", prs=(), resume=None):
+        self.ecrire(*entrees)
+        d = session(cat, HEURE, prs, frais=resume is not None, cliSessionId="cli")
+        if resume is not None:
+            d["postTurnSummary"]["needs_action"] = resume
+        d["lastActivityAt"] = d["lastTurnEdgeAt"] = self.maintenant - HEURE
+        return collect.classer_session(d, self.maintenant, self.trouve, revues=revues)
+
+    def test_revue_fermee_sans_decision(self):
+        t = self.maintenant - 2 * HEURE
+        # Une revue au premier plan : son retour dit « dismissed ».
+        r = self.revue(lancement("l1", "plannotator annotate /tmp/essai/plan.md --gate --json", t, fond=False),
+                       resultat("l1", FERMEE, t + 60_000), FIN)
+        self.assertEqual(r, {"etat": "fermee", "quand": t + 60_000, "type": "Document à annoter", "cible": "plan.md", "enParle": None})
+        # En tâche de fond : fin de la tâche, puis la session lit sa sortie, qui dit « dismissed ».
+        r = self.revue(lancement("l1", "cd /tmp && PORT=1 plannotator review --gate --json", t), accuse("l1", t + 1000),
+                       notification("l1", "completed", t + 50_000), outil("r1", "Read", {"file_path": sortie_de("l1")}, t + 51_000),
+                       resultat("r1", FERMEE, t + 52_000), FIN)
+        self.assertEqual((r["etat"], r["quand"], r["type"], r["cible"]), ("fermee", t + 52_000, "Relecture avant commit", ""))
+
+    def test_seule_la_sortie_de_la_revue_la_ferme(self):
+        t = self.maintenant - 2 * HEURE
+        debut = [lancement("l1", "plannotator annotate plan.md --gate --json", t), accuse("l1", t + 1000)]
+        # Un résultat sans rapport (un autre fichier lu) qui contient « dismissed » ne ferme rien.
+        autre = [outil("r1", "Read", {"file_path": "/tmp/autre/session.jsonl"}, t + 2000), resultat("r1", FERMEE, t + 3000), FIN]
+        self.assertEqual(self.revue(*debut, *autre)["etat"], "interrompue")
+        # Le même texte lu dans le fichier de sortie de la tâche la ferme, par son chemin ou par son identifiant.
+        lu = [outil("r2", "Bash", {"command": f"cat {sortie_de('l1')}"}, t + 2000), resultat("r2", FERMEE, t + 3000), FIN]
+        self.assertEqual(self.revue(*debut, *lu)["etat"], "fermee")
+        lu = [outil("r3", "TaskOutput", {"task_id": "bl1"}, t + 2000), resultat("r3", FERMEE, t + 3000), FIN]
+        self.assertEqual(self.revue(*debut, *lu)["etat"], "fermee")
+
+    def test_revue_interrompue_ou_rendue(self):
+        t = self.maintenant - 2 * HEURE
+        lance = [lancement("l1", "plannotator annotate plan.md --gate", t), accuse("l1", t + 1000)]
+        # Lancée en fond, rien d'autre : interrompue, à l'heure du lancement.
+        r = self.revue(*lance, FIN)
+        self.assertEqual((r["etat"], r["quand"]), ("interrompue", t))
+        # La tâche a fini et rendu quelque chose, sans « dismissed » : plus rien en attente.
+        self.assertIsNone(self.revue(*lance, notification("l1", "completed", t + 9000), FIN))
+        # La tâche s'est arrêtée sans finir : interrompue.
+        self.assertEqual(self.revue(*lance, notification("l1", "killed", t + 9000), FIN)["etat"], "interrompue")
+        # La notification peut arriver hors d'une entrée « user » : elle compte quand même.
+        file = {"type": "queue-operation", "timestamp": iso(t + 9000), "content": "<task-notification><tool-use-id>l1</tool-use-id><status>completed</status></task-notification>"}
+        self.assertIsNone(self.revue(*lance, file, FIN))
+
+    def test_decision_prise_ou_reponse_de_la_personne(self):
+        t = self.maintenant - 2 * HEURE
+        for decision in ('{"decision":"approved"}', '{"decision" : "annotated", "feedback": "x"}'):
+            self.assertIsNone(self.revue(lancement("l1", "plannotator last", t, fond=False), resultat("l1", decision, t + 1000), FIN))
+        # Un retour au premier plan sans décision lisible : plus rien en attente non plus.
+        self.assertIsNone(self.revue(lancement("l1", "plannotator review", t, fond=False), resultat("l1", "ok", t + 1000), FIN))
+        # Fermée, puis la personne a écrit : ce qui précède ne compte plus.
+        self.assertIsNone(self.revue(lancement("l1", "plannotator review", t, fond=False), resultat("l1", FERMEE, t + 1000), FIN, PERSONNE, FIN))
+
+    def test_une_relance_remplace_la_revue_fermee(self):
+        t = self.maintenant - 2 * HEURE
+        r = self.revue(lancement("l1", "plannotator review", t, fond=False), resultat("l1", FERMEE, t + 1000),
+                       lancement("l2", "plannotator annotate-last --gate", t + 5000), accuse("l2", t + 6000), FIN)
+        self.assertEqual((r["etat"], r["quand"], r["type"]), ("interrompue", t + 5000, "Document à annoter"))
+        r = self.revue(lancement("l1", "plannotator review", t, fond=False), resultat("l1", FERMEE, t + 1000),
+                       lancement("l2", "plannotator review", t + 5000, fond=False), resultat("l2", '{"decision":"approved"}', t + 6000), FIN)
+        self.assertIsNone(r)
+
+    def test_ce_qui_n_est_pas_un_lancement(self):
+        t = self.maintenant - 2 * HEURE
+        for commande in ("plannotator --help", "plannotator review --help", "plannotator sessions", "ls ~/.plannotator/sessions", "echo xplannotator review"):
+            self.assertIsNone(self.revue(lancement("l1", commande, t, fond=False), resultat("l1", FERMEE, t + 1000), FIN), commande)
+
+    def test_ce_que_la_session_a_dit_depuis_le_lancement(self):
+        t = self.maintenant - 2 * HEURE
+        ferme = [lancement("l1", "plannotator review", t, fond=False), resultat("l1", FERMEE, t + 1000)]
+        self.assertIsNone(self.revue(*ferme, FIN)["enParle"])
+        self.assertTrue(self.revue(*ferme, EN_PARLE, FIN)["enParle"])
+        self.assertFalse(self.revue(*ferme, question("Option A ou B ?"), FIN)["enParle"])
+        for texte in ("Code review faite, PR approved.", "Prête pour ta relecture.", "Je t'approuve ça ?"):
+            self.assertFalse(self.revue(*ferme, bilan(texte), FIN)["enParle"], texte)
+        self.assertTrue(self.revue(*ferme, bilan("Ouvre PLANNOTATOR"), FIN)["enParle"])
+        # Le dernier « wrap_up » compte ; un « wrap_up » d'avant le lancement ne compte pas.
+        self.assertFalse(self.revue(*ferme, EN_PARLE, bilan("Tests verts."), FIN)["enParle"])
+        self.assertIsNone(self.revue(EN_PARLE, *ferme, FIN)["enParle"])
+
+    def test_tache_de_la_revue_arretee_par_la_session(self):
+        t = self.maintenant - 2 * HEURE
+        lance = [lancement("l1", "plannotator review --gate", t), accuse("l1", t + 1000)]
+        for nom, entree in (("TaskStop", {"task_id": "bl1"}), ("KillShell", {"shell_id": "bl1"})):
+            r = self.revue(*lance, outil("k1", nom, entree, t + 5000), resultat("k1", "stopped", t + 6000),
+                           question("Option A ou B ?"), FIN)
+            self.assertIsNone(r, nom)
+        # L'arrêt d'une autre tâche ne la ferme pas.
+        r = self.revue(*lance, outil("k1", "TaskStop", {"task_id": "bautre"}, t + 5000), FIN)
+        self.assertEqual(r["etat"], "interrompue")
+
+    def test_cible_d_un_lancement(self):
+        self.assertEqual(collect.lancement_revue('plannotator annotate --title "Mon titre" plan.md --gate'), ("Document à annoter", "plan.md"))
+        self.assertEqual(collect.lancement_revue('plannotator annotate plan.md --title "Mon titre" --json'), ("Document à annoter", "plan.md"))
+        self.assertEqual(collect.lancement_revue('plannotator annotate --result-file /tmp/r.json "/tmp/mes notes/le plan.md" && echo ok'),
+                         ("Document à annoter", "le plan.md"))
+        self.assertEqual(collect.lancement_revue("plannotator annotate 'plan.md"), ("Document à annoter", "'plan.md"))
+        self.assertEqual(collect.lancement_revue("plannotator review --diff-type uncommitted"), ("Relecture avant commit", ""))
+        self.assertIsNone(collect.lancement_revue("plannotator sessions"))
+
+    def test_revue_fermee_sur_la_ligne_de_la_session(self):
+        t = self.maintenant - 2 * HEURE
+        ferme = [lancement("l1", "plannotator annotate /tmp/essai/plan.md", t, fond=False), resultat("l1", FERMEE, t + 60_000), EN_PARLE, FIN]
+        s = self.classer(*ferme)
+        self.assertEqual((s["etat"], s["raison"]), ("attend toi", "sa revue Plannotator s'est fermée sans décision"))
+        self.assertEqual(s["revueFermee"], {"etat": "fermee", "quand": collect.date_courte(t + 60_000).replace(" ", " à "),
+                                            "type": "Document à annoter", "cible": "plan.md"})
+        self.assertRegex(s["revueFermee"]["quand"], r"^\d\d/\d\d à \d\d:\d\d$")
+        self.assertFalse(s.get("direct"))
+        # Une revue ouverte pour la session : c'est elle qui compte.
+        ouverte = {"port": 5001, "url": "http://localhost:5001", "type": "Plan à valider", "titre": "Le plan", "cible": "plan.md"}
+        s = self.classer(*ferme, revues=[ouverte])
+        self.assertNotIn("revueFermee", s)
+        # Sans dossier Plannotator lu, rien ne dit qu'une revue n'est plus ouverte : pas de marque.
+        self.ecrire(*ferme)
+        d = session("review_ready", HEURE, frais=False, cliSessionId="cli")
+        d["lastActivityAt"] = d["lastTurnEdgeAt"] = self.maintenant - HEURE
+        self.assertNotIn("revueFermee", collect.classer_session(d, self.maintenant, self.trouve, avec_revues=False))
+        # Ses PR sont toutes mergées : elle est finie, sans marque.
+        s = self.classer(*ferme, prs=[pr("MERGED")])
+        self.assertEqual(s["etat"], "fini")
+        self.assertNotIn("revueFermee", s)
+
+    def test_marque_seulement_si_la_session_parle_de_la_revue(self):
+        t = self.maintenant - 2 * HEURE
+        ferme = [lancement("l1", "plannotator review", t, fond=False), resultat("l1", FERMEE, t + 1000)]
+        # Un « wrap_up » sans rapport après la fermeture : pas de marque, sa vraie question garde ses réponses.
+        s = self.classer(*ferme, question("Option A ou B ?", [{"label": "A"}, {"label": "B"}]), FIN)
+        self.assertNotIn("revueFermee", s)
+        self.assertEqual((s["etat"], s["choix"]), ("attend toi", ["A", "B"]))
+        # Une relecture sur GitHub n'est pas la revue Plannotator.
+        s = self.classer(*ferme, bilan("PR ouverte, prête pour ta relecture sur GitHub"), FIN)
+        self.assertNotIn("revueFermee", s)
+        # Un « wrap_up » qui en parle (Plannotator, ou le bouton « Approve ») : la marque.
+        for texte in ("Je rouvre la revue dans Plannotator ?", "Pour valider, clique Approve."):
+            s = self.classer(*ferme, question(texte), FIN)
+            self.assertEqual((s["etat"], s["revueFermee"]["etat"]), ("attend toi", "fermee"), texte)
+        # Aucun « wrap_up » depuis le lancement : le résumé de l'app décide.
+        s = self.classer(*ferme, FIN, resume="Valide la revue dans Plannotator")
+        self.assertEqual(s["revueFermee"]["etat"], "fermee")
+        s = self.classer(*ferme, FIN, resume="Choisis entre A et B")
+        self.assertNotIn("revueFermee", s)
+        s = self.classer(*ferme, FIN, resume="conflict resolution approved")
+        self.assertNotIn("revueFermee", s)
+        s = self.classer(*ferme, FIN, resume="clique Approve dans l'onglet ouvert")
+        self.assertEqual(s["revueFermee"]["etat"], "fermee")
+        s = self.classer(*ferme, FIN)
+        self.assertNotIn("revueFermee", s)
+
+    def test_revue_interrompue_d_une_session_qui_ne_travaille_que_par_sa_tache_de_fond(self):
+        t = self.maintenant - 10 * 60_000
+        s = self.classer(lancement("l1", "plannotator annotate plan.md", t), accuse("l1", t + 1000), EN_PARLE, FIN)
+        self.assertEqual((s["etat"], s["raison"]), ("attend toi", "sa revue Plannotator s'est arrêtée sans décision"))
+        self.assertEqual(s["revueFermee"]["etat"], "interrompue")
+        # Lancée il y a moins d'une minute : Plannotator n'a peut-être pas encore écrit sa revue.
+        t = self.maintenant - 20_000
+        s = self.classer(lancement("l1", "plannotator annotate plan.md", t), accuse("l1", t + 1000), EN_PARLE, FIN)
+        self.assertNotIn("revueFermee", s)
+        self.assertEqual(s["etat"], "travaille")
+
+    def test_revue_ouverte_meme_si_elle_parait_travailler(self):
+        d = session("completed", 1000, cliSessionId="cli-inexistant")
+        d["lastTurnEdgeAt"] = NOW - 60_000
+        self.assertEqual(collect.classer_session(d, NOW)["etat"], "travaille")
+        ouverte = {"port": 5001, "url": "http://localhost:5001", "type": "Plan à valider", "titre": "", "cible": "plan.md", "cli": "x"}
+        s = collect.classer_session(d, NOW, revues=[ouverte])
+        self.assertEqual((s["etat"], s["raison"]), ("attend toi", "elle a ouvert une revue Plannotator et attend ta décision"))
+        self.assertEqual(s["revues"], [{"port": 5001, "url": "http://localhost:5001", "type": "Plan à valider", "titre": "", "cible": "plan.md"}])
+
+    def test_les_choix_proposes_par_la_session(self):
+        actions = [{"label": "Option A"}, {"action": "commit"}, {"label": "Merger", "action": "merge"}, {"label": "Option B"}]
+        s = self.classer(question("Laquelle ?", actions), FIN)
+        self.assertEqual((s["choix"], s["reco"]), (["Option A", "Option B"], "Option A"))
+        self.assertEqual(self.classer(question("Laquelle ?"), FIN)["choix"], [])
+        # Au plus quatre, chacun coupé à 60 caractères.
+        s = self.classer(question("Laquelle ?", [{"label": f"Choix {i} " + "mot " * 20} for i in range(6)]), FIN)
+        self.assertEqual(len(s["choix"]), 4)
+        self.assertEqual(len(s["choix"][0]), 60)
+
+
+class Accords(unittest.TestCase):
+    def direct(self, texte, cfg=None):
+        d = session("blocked", HEURE)
+        d["postTurnSummary"]["needs_action"] = texte
+        s = collect.classer_session(d, NOW, accords=collect.mots_accord(cfg or {}))
+        self.assertEqual(s["etat"], "attend toi")
+        return s.get("direct")
+
+    def test_une_question_qui_demande_un_accord(self):
+        self.assertTrue(self.direct("Je merge la PR ?"))
+        self.assertTrue(self.direct("Je pousse la branche ?"))
+        self.assertTrue(self.direct("OK pour le PUSH ?"))
+        self.assertTrue(self.direct("On déploie en prod ?"))
+        self.assertTrue(self.direct("Tu poses feu-vert ?", {"labelOk": "feu-vert"}))
+        self.assertFalse(self.direct("Tu poses feu-vert ?"))
+        self.assertFalse(self.direct("Option A ou B pour l'étape 3 ?"))
+        # Seulement au début d'un mot.
+        self.assertFalse(self.direct("Le bug émerge-t-il encore ?"))
+
+    def test_la_liste_des_reglages(self):
+        self.assertFalse(self.direct("Je merge la PR ?", {"accordsDirects": ["envoi"]}))
+        self.assertTrue(self.direct("J'envoie le courriel ?", {"accordsDirects": ["envoi"]}))
+        self.assertTrue(self.direct("Tu poses feu-vert ?", {"accordsDirects": ["envoi"], "labelOk": "feu-vert"}))
+        self.assertFalse(self.direct("Je merge la PR ?", {"accordsDirects": False, "labelOk": "feu-vert"}))
+        self.assertFalse(self.direct("Je merge la PR ?", {"accordsDirects": []}))
+        self.assertEqual(collect.mots_accord({"accordsDirects": False, "labelOk": "x"}), [])
+        self.assertIn("merg", collect.mots_accord({}))
+
+    def test_la_question_en_entier(self):
+        d = session("blocked", HEURE)
+        d["postTurnSummary"]["needs_action"] = "mot " * 100
+        self.assertEqual(len(collect.classer_session(d, NOW)["detail"]), 300)
+
+
+class Rattachement(unittest.TestCase):
+    def test_chaque_revue_sur_la_ligne_de_sa_session(self):
+        import tempfile, time as t
+        maintenant = int(t.time() * 1000)
+        with tempfile.TemporaryDirectory() as dossier:
+            os.makedirs(os.path.join(dossier, "a", "b"))
+            def poser(nom, cli, **plus):
+                d = session("completed", HEURE, sessionId=nom, cliSessionId=cli, **plus)
+                d["lastActivityAt"] = d["lastTurnEdgeAt"] = maintenant - HEURE
+                d["postTurnSummary"]["needs_action"] = ""
+                json.dump(d, open(os.path.join(dossier, "a", "b", f"{nom}.json"), "w"))
+            poser("local_un", "cli-essai-un")
+            poser("local_deux", "cli-essai-deux")
+            # Archivée mais suivie : sa revue ouverte la garde « attend toi ».
+            poser("local_trois", "cli-essai-trois", isArchived=True, title="Suivie : la suite")
+            def ouverte(port, cli):
+                return {"port": port, "url": f"http://localhost:{port}", "type": "Plan à valider", "session": "", "sessionId": "",
+                        "cli": cli, "titre": f"Plan {port}", "cible": "plan.md"}
+            ouvertes = [ouverte(5001, "cli-essai-un"), ouverte(5002, "cli-essai-un"), ouverte(5003, "cli-essai-trois"),
+                        ouverte(5004, "cli-ailleurs"), ouverte(5005, "cli-essai-moi")]
+            ancien, collect.SESSIONS = collect.SESSIONS, dossier
+            try:
+                liste, _ = collect.sessions("cli-essai-moi", ["suivie"], {}, [], ouvertes)
+            finally:
+                collect.SESSIONS = ancien
+            par_id = {s["id"]: s for s in liste}
+            un = par_id["local_un"]
+            self.assertEqual((un["etat"], un["raison"]), ("attend toi", "elle a ouvert une revue Plannotator et attend ta décision"))
+            self.assertEqual([r["port"] for r in un["revues"]], [5001, 5002])
+            self.assertEqual(set(un["revues"][0]), {"port", "url", "type", "titre", "cible"})
+            self.assertEqual(liste[0]["etat"], "attend toi")
+            self.assertEqual(par_id["local_deux"]["etat"], "fini")
+            self.assertNotIn("revues", par_id["local_deux"])
+            self.assertEqual(par_id["local_trois"]["etat"], "attend toi")
+            # Restent à part : celle d'une session inconnue et celle de la session qui affiche le panneau.
+            reste = collect.revues_sans_ligne(ouvertes, liste)
+            self.assertEqual([r["port"] for r in reste], [5004, 5005])
+            self.assertTrue(all("cli" not in r for r in reste))
 
 
 if __name__ == "__main__":

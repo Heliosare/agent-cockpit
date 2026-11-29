@@ -17,6 +17,14 @@ export type Session = {
   detail: string
   /** Ce que la session recommande de répondre à sa question, quand elle l'a dit. */
   reco?: string
+  /** Les réponses que la session propose avec sa question, dans l'ordre (la première est sa recommandation). */
+  choix?: string[]
+  /** Sa question demande un merge, un push ou un accord (réglage « accordsDirects ») : elle se répond dans la session. */
+  direct?: boolean
+  /** Les revues Plannotator qu'elle a ouvertes et qui attendent la décision de la personne. */
+  revues?: RevueSession[]
+  /** Sa dernière revue Plannotator n'est plus ouverte, et rien n'a été décidé. `quand` : « jj/mm à HH:MM ». */
+  revueFermee?: { etat: 'fermee' | 'interrompue'; quand: string; type: string; cible: string }
   /** Ses propres PR sont toutes mergées ou fermées : finie, elle n'est plus « à vérifier ». */
   livree?: boolean
   /** Les numéros de ses propres PR encore ouvertes. */
@@ -78,14 +86,18 @@ export type Tache = { libelle: string; texte: string; court?: string }
 /** Une chose mise de côté pour plus tard (« a-faire.json »). `pour` : AAAA-MM-JJ. `session` : celle à rouvrir. */
 export type AFaire = { id: string; texte: string; detail?: string; pour?: string; session?: string }
 
-/** Une revue Plannotator ouverte : un plan, une relecture avant commit ou un document, qui attend la personne. */
-export type Revue = { port: number; url: string; type: string; session: string; sessionId?: string; phrase: string; cible: string }
+/** Une revue Plannotator ouverte, sur la ligne de sa session : un plan, une relecture avant commit ou
+ * un document, qui attend la personne. `titre` : le premier titre du document relu, ou "". `cible` : ce qui est relu. */
+export type RevueSession = { port: number; url: string; type: string; titre: string; cible: string }
+
+/** Une revue Plannotator ouverte que la ligne d'aucune session ne montre. */
+export type Revue = RevueSession & { session: string; sessionId?: string }
 
 export type Snapshot = {
   sessions: Session[]
   /** La session qui affiche le panneau. */
   moi?: { favori: boolean; id?: string }
-  /** Les revues Plannotator ouvertes, montrées dans « À valider ». */
+  /** Les revues Plannotator ouvertes qui ne sont sur la ligne d'aucune session, montrées en tête de « À toi ». */
   revues?: Revue[]
   /** La liste « À faire », montrée dans le groupe épinglé. */
   aFaire?: AFaire[]
@@ -125,7 +137,7 @@ export type Snapshot = {
 }
 
 /** Ce qu'un bouton demande à Claude : un texte à trous, voir CONSIGNES_DEFAUT. */
-export type Consignes = { tester?: string; merger?: string; lancer?: string; ok?: string; valider?: string; relais?: string; conflit?: string }
+export type Consignes = { tester?: string; merger?: string; lancer?: string; ok?: string; relais?: string; conflit?: string; rouvrir?: string }
 
 /** Ce que la garde reproche à une PR : les fichiers de tests touchés, et combien de changements dans chacun. */
 export type DetailGarde = { etat: 'en cours' | 'pret' | 'echec'; fichiers: { fichier: string; changements: number }[] }
@@ -156,6 +168,8 @@ export type Vue = {
   okDemande: Record<number, number>
   /** Les PR dont la résolution du conflit vient d'être demandée, avec l'heure. */
   conflitDemande?: Record<number, number>
+  /** Les sessions dont la réouverture de la revue vient d'être demandée, avec l'heure (ms). */
+  rouvertureDemandee?: Record<string, number>
   /** Les piles arrêtées sont dépliées sous « Localhost ». */
   pilesArretees: boolean
   /** Les sessions auxquelles une réponse a été envoyée depuis le panneau : le mot envoyé, et l'activité de la session à ce moment. */
