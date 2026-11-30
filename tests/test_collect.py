@@ -849,5 +849,308 @@ class Rattachement(unittest.TestCase):
             self.assertTrue(all("cli" not in r for r in reste))
 
 
+def gh_simule(reponses):
+    """Un lanceur de commandes qui ne touche pas au réseau : la réponse de chaque commande `gh`, selon son
+    sous-commande (« issue », « pr », « run ») ; None : `gh` échoue. Garde les commandes reçues."""
+    recus = []
+
+    def lancer(argv, timeout=20, cwd=None):
+        recus.append((list(argv), timeout))
+        r = reponses.get(argv[1])
+        if r is None:
+            return 1, ""
+        return 0, r if isinstance(r, str) else json.dumps(r)
+    lancer.recus = recus
+    return lancer
+
+
+T0 = 1_794_926_096_000  # 17/11 14:34:56 UTC
+
+
+def passage(statut, conclusion, ms, url="https://example.invalid/run/1"):
+    return {"status": statut, "conclusion": conclusion, "createdAt": iso(ms), "url": url}
+
+
+class Priorites(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        collect.regler_fuseau("Europe/Paris")
+        self.dossier = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        collect.regler_fuseau(None)
+        self.dossier.cleanup()
+
+    def ecrire(self, contenu):
+        with open(os.path.join(self.dossier.name, "priorites.json"), "w") as f:
+            f.write(contenu if isinstance(contenu, str) else json.dumps(contenu))
+        return collect.lire_priorites(self.dossier.name)
+
+    def verrou(self, v, reponses=None, repo="moi/depot"):
+        lu = self.ecrire({"verrous": [v]})["verrous"][0]
+        lancer = gh_simule(reponses or {})
+        return collect.etat_verrou(lu, repo, lancer), lancer.recus
+
+    def test_mot_entier_sans_tenir_compte_de_la_casse(self):
+        mots = ["lancement"]
+        self.assertTrue(collect.est_prioritaire("Démo lancement 2", mots))
+        self.assertTrue(collect.est_prioritaire("LANCEMENT : la page", mots))
+        self.assertTrue(collect.est_prioritaire("Préparer le lancement.", mots))
+        self.assertFalse(collect.est_prioritaire("Le relancement du site", mots))
+        self.assertFalse(collect.est_prioritaire("lancements", mots))
+        self.assertFalse(collect.est_prioritaire("Démo lancement 2", []))
+        self.assertFalse(collect.est_prioritaire(None, mots))
+        # Un mot avec des caractères spéciaux est pris tel quel.
+        self.assertTrue(collect.est_prioritaire("Version 2.0 (bêta)", ["2.0"]))
+        self.assertFalse(collect.est_prioritaire("Version 210", ["2.0"]))
+
+    def test_le_vrai_titre_d_une_session_epinglee(self):
+        import tempfile, time as t
+        maintenant = int(t.time() * 1000)
+        with tempfile.TemporaryDirectory() as dossier:
+            os.makedirs(os.path.join(dossier, "a", "b"))
+            def poser(nom, titre):
+                d = session("completed", HEURE, sessionId=nom, title=titre)
+                d["lastActivityAt"] = d["lastTurnEdgeAt"] = maintenant - HEURE
+                json.dump(d, open(os.path.join(dossier, "a", "b", f"{nom}.json"), "w"))
+            poser("local_un", "Démo lancement 2")
+            poser("local_deux", "Coordination")
+            poser("local_trois", "Le relancement")
+            epingles = [{"titre": "démo", "nom": "Coordinateur"}, {"titre": "coordination", "nom": "Lancement"}]
+            ancien, collect.SESSIONS = collect.SESSIONS, dossier
+            try:
+                liste, _ = collect.sessions("moi", (), {}, epingles, (), (), True, ["lancement"])
+                sans, _ = collect.sessions("moi", (), {}, epingles)
+            finally:
+                collect.SESSIONS = ancien
+            par_id = {s["id"]: s for s in liste}
+            # Prioritaire par son vrai titre, affichée sous son surnom.
+            self.assertEqual((par_id["local_un"]["titre"], par_id["local_un"].get("prioritaire")), ("Coordinateur", True))
+            # Un surnom qui contient le mot ne compte pas.
+            self.assertNotIn("prioritaire", par_id["local_deux"])
+            self.assertNotIn("prioritaire", par_id["local_trois"])
+            # Sans mots, aucune session ne porte la marque.
+            self.assertTrue(all("prioritaire" not in s for s in sans))
+
+    def test_pr_prioritaire_par_sa_session_ou_par_son_titre(self):
+        liste = [{"numero": 1, "titre": "Corrige le formulaire"}, {"numero": 2, "titre": "Lancement : la page d'accueil"},
+                 {"numero": 3, "titre": "Autre chose"}, {"numero": 4, "titre": "Le relancement"}]
+        auteurs = {"1": {"id": "local_un", "cli": "c1", "activite": 1}, "3": {"id": "local_trois", "cli": "c3", "activite": 1}}
+        titres = {"local_un": "Démo lancement 2", "local_trois": "Ménage"}
+        collect.marquer_prs(liste, auteurs, titres, ["lancement"])
+        self.assertEqual([p.get("prioritaire", False) for p in liste], [True, True, False, False])
+        # Sans mots : aucune marque. Sans liste (GitHub muet) : rien ne casse.
+        autre = [{"numero": 2, "titre": "Lancement"}]
+        collect.marquer_prs(autre, {}, {}, [])
+        self.assertNotIn("prioritaire", autre[0])
+        collect.marquer_prs(None, {}, {}, ["lancement"])
+
+    def test_le_titre_des_sessions_qui_ont_ouvert_les_pr(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as dossier:
+            os.makedirs(os.path.join(dossier, "a", "b"))
+            d = session("completed", HEURE, [pr("OPEN", prNumber=34)], sessionId="local_un", cliSessionId="c1", title="Démo lancement 2")
+            json.dump(d, open(os.path.join(dossier, "a", "b", "local_un.json"), "w"))
+            ancien, collect.SESSIONS = collect.SESSIONS, dossier
+            try:
+                titres = {}
+                auteurs = collect.auteurs_des_pr(titres)
+                sans = collect.auteurs_des_pr()
+            finally:
+                collect.SESSIONS = ancien
+        self.assertEqual(titres, {"local_un": "Démo lancement 2"})
+        # La sortie « auteurs » ne change pas.
+        self.assertEqual(auteurs, sans)
+        self.assertEqual(set(auteurs["34"]), {"id", "cli", "activite"})
+
+    def test_fichier_absent_illisible_ou_mal_type(self):
+        self.assertIsNone(collect.lire_priorites(self.dossier.name))
+        self.assertIsNone(collect.priorites_sortie(None, "moi/depot", True))
+        for faux in ("{ pas du json", "[1, 2]", '"texte"', "null"):
+            lu = self.ecrire(faux)
+            self.assertEqual(lu, {"erreur": "priorites.json illisible"}, faux)
+            self.assertEqual(collect.priorites_sortie(lu, "moi/depot", True), {"erreur": "priorites.json illisible"})
+        # De mauvais types : ignorés, le reste tient.
+        lu = self.ecrire({"titre": 3, "mots": ["lancement", 4, "", None], "replierLeReste": "oui",
+                          "verrous": [{"texte": "Relecture finale", "fait": False}, "bruit", {"fait": True}, {"texte": 5, "fait": True},
+                                      {"texte": "Sans source"}, {"texte": "Ticket mal écrit", "issue": "douze"}]})
+        self.assertEqual(lu["titre"], "Priorités")
+        self.assertEqual(lu["mots"], ["lancement"])
+        self.assertFalse(lu["replierLeReste"])
+        self.assertEqual([v["texte"] for v in lu["verrous"]], ["Relecture finale", "Sans source", "Ticket mal écrit"])
+        lu = self.ecrire({"mots": "lancement", "verrous": {"texte": "x"}})
+        self.assertEqual((lu["mots"], lu["verrous"]), ([], []))
+        # Lisible : titre, replierLeReste, verrous ; pas les mots.
+        lu = self.ecrire({"titre": "Lancement", "mots": ["lancement"], "replierLeReste": True,
+                          "verrous": [{"texte": "Relecture finale", "fait": True}]})
+        self.assertEqual(collect.priorites_sortie(lu, "", True),
+                         {"titre": "Lancement", "replierLeReste": True,
+                          "verrous": [{"texte": "Relecture finale", "etat": "leve", "detail": "fait", "url": ""}]})
+
+    def test_huit_verrous_au_plus(self):
+        lu = self.ecrire({"verrous": [{"texte": f"Verrou {i}", "fait": True} for i in range(12)]})
+        self.assertEqual(len(lu["verrous"]), 8)
+        self.assertEqual(lu["verrous"][-1]["texte"], "Verrou 7")
+        self.assertEqual(len(collect.priorites_sortie(lu, "", True)["verrous"]), 8)
+
+    def test_sans_github_les_verrous_valent_null(self):
+        lu = self.ecrire({"titre": "Lancement", "verrous": [{"texte": "Dernier ticket bloquant", "issue": 12}, {"texte": "x", "fait": True}]})
+        lancer = gh_simule({"issue": {"state": "OPEN", "url": "u"}})
+        self.assertEqual(collect.priorites_sortie(lu, "moi/depot", False, lancer),
+                         {"titre": "Lancement", "replierLeReste": False, "verrous": None})
+        self.assertEqual(lancer.recus, [])
+
+    def test_ticket_ouvert_ou_ferme(self):
+        r, recus = self.verrou({"texte": "Dernier ticket bloquant", "issue": 12},
+                               {"issue": {"state": "OPEN", "url": "https://example.invalid/issues/12"}})
+        self.assertEqual(r, {"texte": "Dernier ticket bloquant", "etat": "bloque", "detail": "ticket #12 ouvert",
+                             "url": "https://example.invalid/issues/12"})
+        self.assertEqual(recus, [(["gh", "issue", "view", "12", "--repo", "moi/depot", "--json", "state,url"], 20)])
+        r, _ = self.verrou({"texte": "Dernier ticket bloquant", "issue": 12}, {"issue": {"state": "CLOSED", "url": "u"}})
+        self.assertEqual((r["etat"], r["detail"]), ("leve", "ticket #12 fermé"))
+
+    def test_pr_mergee_ouverte_ou_fermee(self):
+        for etat, attendu in (("MERGED", ("leve", "PR #34 mergée")), ("OPEN", ("bloque", "PR #34 pas encore mergée")),
+                              ("CLOSED", ("bloque", "PR #34 fermée sans merge"))):
+            r, recus = self.verrou({"texte": "Migration des données", "pr": 34},
+                                   {"pr": {"state": etat, "url": "https://example.invalid/pull/34"}})
+            self.assertEqual((r["etat"], r["detail"], r["url"]), (*attendu, "https://example.invalid/pull/34"), etat)
+            self.assertEqual(recus[0][0], ["gh", "pr", "view", "34", "--repo", "moi/depot", "--json", "state,url"])
+
+    def test_workflow(self):
+        v = {"texte": "Contrôles de la branche principale", "workflow": "ci.yml", "branche": "main"}
+        quand = collect.date_courte(T0).replace(" ", " à ")
+        self.assertEqual(quand, "17/11 à 15:34")
+        # Rouge.
+        r, recus = self.verrou(v, {"run": [passage("completed", "failure", T0, "https://example.invalid/run/9"),
+                                           passage("completed", "success", T0 - 3 * HEURE)]})
+        self.assertEqual(r, {"texte": v["texte"], "etat": "bloque", "detail": f"rouge depuis le {quand}",
+                             "url": "https://example.invalid/run/9"})
+        self.assertEqual(recus, [(["gh", "run", "list", "--repo", "moi/depot", "--workflow", "ci.yml", "--branch", "main",
+                                   "--limit", "10", "--json", "status,conclusion,createdAt,url"], 20)])
+        # Verte.
+        r, _ = self.verrou(v, {"run": [passage("completed", "success", T0), passage("completed", "failure", T0 - HEURE)]})
+        self.assertEqual((r["etat"], r["detail"]), ("leve", f"verte depuis le {quand}"))
+        # En cours.
+        r, _ = self.verrou(v, {"run": [passage("in_progress", "", T0), passage("completed", "success", T0 - HEURE)]})
+        self.assertEqual((r["etat"], r["detail"]), ("cours", f"en cours depuis le {quand}"))
+        # Un passage annulé ou sauté est ignoré : le précédent compte.
+        r, _ = self.verrou(v, {"run": [passage("completed", "cancelled", T0 + HEURE), passage("completed", "skipped", T0 + HEURE),
+                                       passage("completed", "success", T0)]})
+        self.assertEqual((r["etat"], r["detail"]), ("leve", f"verte depuis le {quand}"))
+        # Deux passages du même lancement, dont un rouge : rouge, à l'heure du plus récent.
+        r, _ = self.verrou(v, {"run": [passage("completed", "success", T0, "https://example.invalid/run/2"),
+                                       passage("completed", "failure", T0 - 60_000, "https://example.invalid/run/1")]})
+        self.assertEqual((r["etat"], r["detail"], r["url"]), ("bloque", f"rouge depuis le {quand}", "https://example.invalid/run/2"))
+        # Un rouge plus ancien que deux minutes est un autre lancement.
+        r, _ = self.verrou(v, {"run": [passage("completed", "success", T0), passage("completed", "failure", T0 - 180_000)]})
+        self.assertEqual(r["etat"], "leve")
+        # Aucun passage, ou rien que des annulés.
+        for vide in ([], [passage("completed", "cancelled", T0)]):
+            r, _ = self.verrou(v, {"run": vide})
+            self.assertEqual((r["etat"], r["detail"], r["url"]), ("inconnu", "aucun passage", ""))
+        # Une autre issue n'est jamais « levé ».
+        r, _ = self.verrou(v, {"run": [passage("completed", "neutral", T0)]})
+        self.assertEqual(r["etat"], "inconnu")
+        # Sans branche : pas d'option --branch.
+        _, recus = self.verrou({"texte": "CI", "workflow": "ci.yml"}, {"run": []})
+        self.assertNotIn("--branch", recus[0][0])
+
+    def test_tenu_a_la_main(self):
+        cas = [({"fait": True}, ("leve", "fait")), ({"fait": False}, ("bloque", "à faire")),
+               ({"fait": True, "depuis": "2026-01-15"}, ("leve", "fait, noté le 15/01")),
+               ({"fait": False, "depuis": "2026-01-15"}, ("bloque", "à faire, noté le 15/01")),
+               ({"fait": False, "depuis": "15/01/2026"}, ("bloque", "à faire")),
+               ({"fait": False, "depuis": "2026-02-31"}, ("bloque", "à faire"))]
+        for v, attendu in cas:
+            r, recus = self.verrou({"texte": "Relecture finale", **v}, repo="")
+            self.assertEqual((r["etat"], r["detail"], r["url"]), (*attendu, ""), v)
+            self.assertEqual(recus, [])
+
+    def test_github_muet_pas_de_depot_source_inconnue(self):
+        for v in ({"texte": "t", "issue": 12}, {"texte": "t", "pr": 34}, {"texte": "t", "workflow": "ci.yml"}):
+            # GitHub ne répond pas.
+            r, _ = self.verrou(v, {})
+            self.assertEqual((r["etat"], r["detail"], r["url"]), ("inconnu", "GitHub ne répond pas", ""), v)
+            # Réponse illisible.
+            r, _ = self.verrou(v, {"issue": "pas du json", "pr": "{ x", "run": "<html>"})
+            self.assertEqual((r["etat"], r["detail"]), ("inconnu", "GitHub ne répond pas"), v)
+            # Réponse d'une forme inattendue.
+            r, _ = self.verrou(v, {"issue": [], "pr": {"state": "DRAFT"}, "run": {"x": 1}})
+            self.assertEqual((r["etat"], r["detail"]), ("inconnu", "GitHub ne répond pas"), v)
+            # Pas de dépôt réglé : aucun appel.
+            r, recus = self.verrou(v, {"issue": {"state": "CLOSED"}}, repo="")
+            self.assertEqual((r["etat"], r["detail"]), ("inconnu", "aucun dépôt réglé"), v)
+            self.assertEqual(recus, [])
+        r, recus = self.verrou({"texte": "Sans source"})
+        self.assertEqual((r["etat"], r["detail"], r["url"]), ("inconnu", "source inconnue", ""))
+        self.assertEqual(recus, [])
+        r, _ = self.verrou({"texte": "Mal écrit", "issue": "douze", "fait": "oui"})
+        self.assertEqual(r["detail"], "source inconnue")
+
+    def test_la_sortie_complete_avec_et_sans_github(self):
+        import contextlib, io, sys, tempfile
+        with tempfile.TemporaryDirectory() as racine:
+            reglages = os.path.join(racine, "reglages")
+            os.makedirs(reglages)
+            json.dump({"repo": "moi/depot", "plannotator": False, "qct": False}, open(os.path.join(reglages, "config.json"), "w"))
+            sessions_app = os.path.join(racine, "app", "a", "b")
+            os.makedirs(sessions_app)
+            for nom, titre, prs_ in (("local_un", "Démo lancement 2", [pr("OPEN", prNumber=34)]), ("local_deux", "Ménage", [pr("OPEN", prNumber=35)])):
+                d = session("completed", HEURE, prs_, sessionId=nom, cliSessionId=f"cli-essai-{nom}", title=titre)
+                json.dump(d, open(os.path.join(sessions_app, f"{nom}.json"), "w"))
+            def une_pr(n, titre):
+                return {"number": n, "title": titre, "url": f"u{n}", "labels": [], "isDraft": False, "statusCheckRollup": [],
+                        "baseRefName": "dev", "headRefName": f"b{n}", "updatedAt": "2026-01-01T10:00:00Z", "mergeable": "MERGEABLE", "body": ""}
+            appels = []
+            def lancer(argv, timeout=20, cwd=None):
+                appels.append(list(argv))
+                if argv[:3] == ["gh", "pr", "list"]:
+                    return 0, json.dumps([une_pr(34, "Formulaire"), une_pr(35, "Lancement : la page"), une_pr(36, "Autre")]
+                                         if "open" in argv else [])
+                if argv[:3] == ["gh", "issue", "view"]:
+                    return 0, json.dumps({"state": "OPEN", "url": "https://example.invalid/issues/12"})
+                return 1, ""
+            sauve = (collect.run, collect.SESSIONS, collect.LAUNCH, collect.HOME, sys.argv)
+            collect.run, collect.SESSIONS = lancer, os.path.join(racine, "app")
+            collect.LAUNCH, collect.HOME = os.path.join(racine, "launch.json"), racine
+            def sortie(*drapeaux):
+                sys.argv = ["collect.py", os.path.join(reglages, "config.json"), "cli-1", *drapeaux]
+                tampon = io.StringIO()
+                with contextlib.redirect_stdout(tampon):
+                    collect.main()
+                return json.loads(tampon.getvalue())
+            try:
+                # Sans fichier : ni « priorites », ni « prioritaire » nulle part.
+                for drapeaux in ((), ("--prs",)):
+                    d = sortie(*drapeaux)
+                    self.assertNotIn("priorites", d)
+                    self.assertNotIn("prioritaire", json.dumps(d))
+                json.dump({"titre": "Lancement", "mots": ["lancement"], "verrous": [{"texte": "Dernier ticket bloquant", "issue": 12}]},
+                          open(os.path.join(reglages, "priorites.json"), "w"))
+                d = sortie()
+                self.assertEqual(d["priorites"], {"titre": "Lancement", "replierLeReste": False, "verrous": None})
+                self.assertEqual({s["id"]: s.get("prioritaire", False) for s in d["sessions"]}, {"local_un": True, "local_deux": False})
+                self.assertFalse(any(a[:3] == ["gh", "issue", "view"] for a in appels))
+                d = sortie("--prs")
+                self.assertEqual(d["priorites"]["verrous"], [{"texte": "Dernier ticket bloquant", "etat": "bloque",
+                                                              "detail": "ticket #12 ouvert", "url": "https://example.invalid/issues/12"}])
+                # #34 par sa session, #35 par son titre ; « auteurs » sans titre.
+                self.assertEqual({p["numero"]: p.get("prioritaire", False) for p in d["prs"]}, {34: True, 35: True, 36: False})
+                self.assertEqual(set(d["auteurs"]["34"]), {"id", "cli", "activite"})
+            finally:
+                collect.run, collect.SESSIONS, collect.LAUNCH, collect.HOME, sys.argv = sauve
+
+    def test_la_resolution_passe_par_run_par_defaut(self):
+        lu = self.ecrire({"verrous": [{"texte": "t", "issue": 12}]})
+        vrai = collect.run
+        collect.run = gh_simule({"issue": {"state": "CLOSED", "url": "u"}})
+        try:
+            sortie = collect.priorites_sortie(lu, "moi/depot", True)
+        finally:
+            collect.run = vrai
+        self.assertEqual(sortie["verrous"][0]["etat"], "leve")
+
+
 if __name__ == "__main__":
     unittest.main()

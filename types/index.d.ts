@@ -37,6 +37,8 @@ export type Session = {
   activite: number | null
   /** Dernière activité, « jj/mm HH:MM », dans le fuseau réglé (« fuseau ») ou celui de la machine. */
   date: string
+  /** Son vrai titre contient un des mots de « priorites.json » : quand elle attend la personne, elle monte dans le groupe des priorités. */
+  prioritaire?: boolean
 }
 
 export type Pr = {
@@ -65,7 +67,16 @@ export type Pr = {
   enMerge?: boolean
   /** Pas mise à jour depuis des jours. Le panneau ne range à part que celles qui seraient « bloquées ». */
   ancien?: boolean
+  /** La session qui l'a ouverte, ou son propre titre, est prioritaire (« priorites.json »). */
+  prioritaire?: boolean
 }
+
+/** Un verrou de « priorites.json » : ce qui bloque le projet prioritaire. `url` : vide s'il n'y en a pas. */
+export type Verrou = { texte: string; etat: 'bloque' | 'leve' | 'cours' | 'inconnu'; detail: string; url: string }
+
+/** Ce que le collecteur dit de « priorites.json ». `erreur` : le fichier ne se lit pas, rien d'autre n'est donné.
+ * `verrous` : `null` quand GitHub n'a pas été lu à ce passage (le panneau garde les derniers connus). */
+export type Priorites = { erreur?: string; titre?: string; replierLeReste?: boolean; verrous?: Verrou[] | null }
 
 export type Pile = {
   nom: string
@@ -136,6 +147,8 @@ export type Snapshot = {
   consignes?: Consignes
   /** Les réponses proposées sous une session qui attend (réglage « reponses »). */
   reponses?: string[]
+  /** Le fichier facultatif « priorites.json » : absent, pas de groupe des priorités. */
+  priorites?: Priorites
 }
 
 /** Ce qu'un bouton demande à Claude : un texte à trous, voir CONSIGNES_DEFAUT. */

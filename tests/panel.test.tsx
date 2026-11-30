@@ -1787,3 +1787,260 @@ test('la question affichée vient du résumé de l’app : la reco du résumé e
   expect(await ui.find({ type: 'Text', text: 'Sa reco : aucune donnée' })).toBeTruthy()
   await ui.unmount()
 })
+
+// ---- Les priorités (« priorites.json ») : un groupe tout en haut du tableau.
+
+const GH_RUN = 'https://github.com/exemple/projet/actions/runs/1'
+const VERROUS = [
+  { texte: 'Contrôles de la branche principale', etat: 'bloque', detail: 'rouge depuis le 17/11 à 15:34', url: GH_RUN },
+  { texte: 'Dernier ticket bloquant', etat: 'leve', detail: 'ticket #12 fermé', url: 'https://github.com/exemple/projet/issues/12' },
+  { texte: 'Migration des données', etat: 'cours', detail: 'en cours depuis le 17/11 à 15:40', url: 'https://github.com/exemple/projet/actions/runs/2' },
+  { texte: 'Relecture finale', etat: 'inconnu', detail: 'source inconnue', url: '' },
+]
+// Bug prod (t'attend) et Release (travaille) sont prioritaires, comme la PR prête #614.
+const avecPriorites = (priorites: Record<string, unknown> = {}, plus: Record<string, unknown> = {}) => ({
+  ...SNAP,
+  sessions: SNAP.sessions.map(s => (['local_a', 'local_b'].includes(s.id) ? { ...s, prioritaire: true } : s)),
+  prs: SNAP.prs.map(p => (p.numero === 614 ? { ...p, prioritaire: true } : p)),
+  priorites: { titre: 'Lancement', replierLeReste: false, verrous: VERROUS, ...priorites },
+  ...plus,
+})
+
+test('priorités : le groupe est le premier du tableau, ses verrous puis les lignes prioritaires qui t\'attendent', async ($, on) => {
+  const snap = avecPriorites()
+  // Une session épinglée : le groupe des priorités passe encore avant.
+  snap.sessions = snap.sessions.map(s => (s.id === 'local_c' ? { ...s, titre: 'Sans suite', epingle: true } : s))
+  const { ran, sent } = await lancer($, on, snap)
+  const ui = await $.ui.mount(pane())
+  const t = await textes(ui)
+  expect(t.indexOf('LANCEMENT')).toBeGreaterThan(-1)
+  expect(t.indexOf('LANCEMENT')).toBeLessThan(t.indexOf('ÉPINGLÉ'))
+  expect(t.indexOf('ÉPINGLÉ')).toBeLessThan(t.indexOf('À TOI'))
+  expect(t).toContain('1 verrou bloque · 1 en cours · 1 état inconnu · 2 à toi')
+  // Les verrous, dans l'ordre du fichier, avant les lignes.
+  const verrou = (texte: string) => t.findIndex((x: string) => x.startsWith(texte))
+  expect(verrou('Contrôles de la branche principale')).toBeLessThan(verrou('Dernier ticket bloquant'))
+  expect(verrou('Migration des données')).toBeLessThan(verrou('Relecture finale'))
+  expect(verrou('Relecture finale')).toBeLessThan(t.indexOf('Bug prod'))
+  // La session qui t'attend et la PR prête montent ; « À toi » ne les liste ni ne les compte plus.
+  expect(await rangs(ui)).toEqual(['Bug prod', '#614', 'Sans suite', 'Autres agents', 'Release', '#501', '#500', '#605', '#429', '#407'])
+  expect(await ui.find({ type: 'Text', text: '1 · ta réponse, ta relecture, ta vérification ou ton merge' })).toBeTruthy()
+  // Celle qui travaille reste dans « En cours », avec son compte.
+  expect(await ui.find({ type: 'Text', text: "3 · rien à faire pour l'instant" })).toBeTruthy()
+  expect(t.indexOf('EN COURS')).toBeLessThan(t.indexOf('Release'))
+  // Mêmes boutons qu'ailleurs : répondre, résumé, ouvrir ; « Merger… » et la case sur la PR.
+  for (const key of ['rep-local_a-0', 'qct-local_a', 's-local_a', 'plus-tard-local_a', 'merge-614', 'coche-614', 'local-614', 'gh-614']) {
+    expect(await ui.find({ key })).toBeTruthy()
+  }
+  await ui.press({ key: 'rep-local_a-1' })
+  expect(await ui.find({ type: 'Text', text: 'Réponse envoyée : Non' })).toBeTruthy()
+  // Le groupe se replie et se déplie depuis sa bande, comme les autres.
+  expect((await ui.find({ key: 'replier-prio' }))?.props.label).toBe('▲ replier')
+  await ui.press({ key: 'replier-prio' })
+  expect(await textes(ui)).not.toContain('Relecture finale · source inconnue')
+  expect(await rangs(ui)).not.toContain('Bug prod')
+  expect(await ui.find({ type: 'Text', text: 'LANCEMENT' })).toBeTruthy()
+  await ui.press({ key: 'replier-prio' })
+  expect(await rangs(ui)).toContain('Bug prod')
+  expect(sent).toEqual([])
+  for (const argv of ran) expect(['/usr/bin/python3', '/usr/bin/open', '/bin/zsh']).toContain(argv[0])
+  await ui.unmount()
+})
+
+test('priorités : un verrou, sa pastille, son texte, son détail coupé au bord, ↗ seulement s\'il a une adresse', async ($, on) => {
+  // Sans la PR #501, dont la pastille dit aussi « En cours ».
+  const { ran, sent } = await lancer($, on, avecPriorites({}, { prs: [pr(614, 300, '17/11 15:34', { prioritaire: true })] }))
+  const ui = await $.ui.mount(pane())
+  expect((await pastille(ui, 'Bloque'))?.props).toMatchObject({ color: '#FF9B8F', weight: 'semibold' })
+  expect((await pastille(ui, 'Levé'))?.props).toMatchObject({ color: '#7FD8A0' })
+  expect((await pastille(ui, 'En cours'))?.props).toMatchObject({ color: '#8FBCFF' })
+  expect((await pastille(ui, 'Inconnu'))?.props).toMatchObject({ color: '#B5B2A9' })
+  for (const fond of ['#4A211D', '#1E3A2A', '#1D3050', '#33312E']) expect(await pilule(ui, fond)).toBe(true)
+  const ligne = await ui.find({ type: 'Text', text: 'Contrôles de la branche principale · rouge depuis le 17/11 à 15:34' })
+  expect(ligne?.props.wrap).toBe('truncate-end')
+  const detail = (await ui.findAll({ type: 'Text' })).find((x: { text: string }) => x.text.trim() === '· rouge depuis le 17/11 à 15:34')
+  expect(detail?.props.dimColor).toBe(true)
+  // ↗ : une icône arrondie, « Ouvrir sur GitHub » au survol, qui ouvre l'adresse.
+  expect((await ui.find({ key: 'verrou-0' }))?.props.label).toBe('↗︎')
+  expect((await ui.find({ key: 'verrou-0' }))?.props.plain).toBeUndefined()
+  const cartes = (await ui.findAll({ type: 'Text' }))
+    .filter((c: { props: { color?: string } }) => c.props.color === 'inverseText')
+    .map((c: { text: string }) => c.text.replace(/\s/g, ' ').trim())
+  expect(cartes.filter((c: string) => c === 'Ouvrir sur GitHub').length).toBe(4)
+  await ui.press({ key: 'verrou-0' })
+  expect(ran).toContainEqual(['/usr/bin/open', GH_RUN])
+  // Sans adresse, pas de ↗.
+  expect(await ui.find({ key: 'verrou-3' })).toBeUndefined()
+  expect(sent).toEqual([])
+  await ui.unmount()
+
+  // Panneau étroit et terminal : les mêmes verrous.
+  const etroit = await $.ui.mount(pane({ bodyColumns: 44 }))
+  expect(await pastille(etroit, 'Bloque')).toBeTruthy()
+  // La pastille a la largeur de la colonne d'état, quel que soit son mot : les textes s'alignent.
+  for (const i of [0, 2]) expect((await etroit.find({ key: `verrou-etat-${i}` }))?.props.width).toBe(9)
+  expect(await etroit.find({ key: 'verrou-0' })).toBeTruthy()
+  await etroit.unmount()
+  const terminal = await $.ui.mount(pane({ bodyColumns: 110 }, 'terminal'))
+  expect((await terminal.find({ type: 'Text', text: /^\s*Bloque\s*$/ }))?.props).toMatchObject({ color: 'error', inverse: true })
+  await terminal.unmount()
+})
+
+const BLOQUE = { texte: 'Migration des données', etat: 'bloque', detail: 'PR #34 pas encore mergée', url: 'https://github.com/exemple/projet/pull/34' }
+const LEVE = { texte: 'Dernier ticket bloquant', etat: 'leve', detail: 'ticket #12 fermé', url: '' }
+const INCONNU = { texte: 'Relecture finale', etat: 'inconnu', detail: 'GitHub ne répond pas', url: '' }
+const COURS = { texte: 'Contrôles de la branche principale', etat: 'cours', detail: 'en cours depuis le 17/11 à 15:40', url: '' }
+const SANS_LIGNE = { sessions: SNAP.sessions, prs: SNAP.prs }
+for (const [nom, priorites, plus, bande, premiere] of [
+  ['3 verrous bloquent, rien ne t\'attend', { verrous: [BLOQUE, BLOQUE, BLOQUE] }, SANS_LIGNE, "3 verrous bloquent · rien ne t'attend", 'Lancement : 3 verrous'],
+  ['deux qui bloquent, un en cours', { verrous: [BLOQUE, COURS, BLOQUE] }, {}, '2 verrous bloquent · 1 en cours · 2 à toi', 'Lancement : 2 verrous, 2 à toi'],
+  ['1 verrou bloque, 2 états inconnus', { verrous: [BLOQUE, INCONNU, INCONNU] }, {}, '1 verrou bloque · 2 états inconnus · 2 à toi', 'Lancement : 1 verrou, 2 à toi'],
+  ['tous levés', { verrous: [LEVE, LEVE] }, {}, 'plus aucun verrou · 2 à toi', 'Lancement : aucun verrou, 2 à toi'],
+  ['un en cours, aucun qui bloque', { verrous: [LEVE, COURS] }, SANS_LIGNE, "1 en cours · rien ne t'attend", 'Lancement : 1 en cours'],
+  ['deux en cours et un inconnu', { verrous: [COURS, COURS, INCONNU] }, {}, '2 en cours · 1 état inconnu · 2 à toi', 'Lancement : 2 en cours, 2 à toi'],
+  ['un levé, un inconnu', { verrous: [LEVE, INCONNU] }, {}, '1 état inconnu · 2 à toi', 'Lancement : 1 état inconnu, 2 à toi'],
+  ['tous inconnus', { verrous: [INCONNU, INCONNU] }, {}, '2 états inconnus · 2 à toi', 'Lancement : 2 états inconnus, 2 à toi'],
+  ['sans verrou déclaré', { verrous: [] }, {}, '2 à toi', 'Lancement : aucun verrou, 2 à toi'],
+  ['sans verrou ni ligne', { verrous: [] }, SANS_LIGNE, "rien ne t'attend", 'Lancement : aucun verrou'],
+  ['verrous pas encore lus', { verrous: null }, {}, '2 à toi', 'Lancement : 2 à toi'],
+] as const) {
+  test(`priorités, résumé de la bande : ${nom}`, async ($, on) => {
+    await lancer($, on, avecPriorites(priorites, plus))
+    const ui = await $.ui.mount(pane())
+    // Exact, one Text each: the first row holds the same words.
+    expect(await textes(ui)).toContain(bande)
+    // La première ligne commence par la même chose, en une phrase.
+    const premiereLigne = (await ui.findAll({ type: 'Text' })).find((x: { text: string }) => x.text.startsWith('Lancement :'))
+    expect(premiereLigne?.text.split(' · ')[0]).toBe(premiere)
+    await ui.unmount()
+  })
+}
+
+test('priorités : la première ligne et la vignette commencent par elles, sans compter deux fois', async ($, on) => {
+  await lancer($, on, avecPriorites())
+  const ui = await $.ui.mount(pane())
+  const premiere = (await ui.findAll({ type: 'Text' })).find((x: { text: string }) => x.text.startsWith('Lancement :'))
+  expect(premiere?.text).toBe('Lancement : 1 verrou, 2 à toi · ● Prod en ligne · 1 à relire')
+  expect(premiere?.props.wrap).toBe('truncate-end')
+  // Ni la session ni la PR prioritaires ne sont recomptées dans la suite.
+  expect(await ui.find({ type: 'Text', text: /t'attend/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /PR prête/ })).toBeUndefined()
+  await ui.unmount()
+
+  const vignette = await $.ui.mount(pane({ placement: 'widget', anchoredEdges: ['bottom', 'right'] }))
+  // Sur sa propre ligne, en premier.
+  expect((await vignette.find({ type: 'Text' }))?.text).toBe('Lancement : 1 verrou, 2 à toi')
+  expect(await vignette.find({ type: 'Text', text: '1 à relire' })).toBeTruthy()
+  expect(await vignette.find({ type: 'Text', text: /t'attend|PR prête/ })).toBeUndefined()
+  expect(await vignette.findAll({ type: 'Button' })).toHaveLength(0)
+  await vignette.unmount()
+})
+
+test('priorités : une revue ouverte d\'une session prioritaire n\'est pas recomptée ; rien d\'autre, la suite se tait', async ($, on) => {
+  const snap = avecPriorites({ verrous: [LEVE] })
+  snap.sessions = snap.sessions.filter(s => s.id !== 'local_d').map(s => (s.id === 'local_a' ? { ...s, revues: [REVUE] } : s))
+  snap.sante = null as never
+  await lancer($, on, snap)
+  const ui = await $.ui.mount(pane())
+  const premiere = (await ui.findAll({ type: 'Text' })).find((x: { text: string }) => x.text.startsWith('Lancement :'))
+  expect(premiere?.text).toBe('Lancement : aucun verrou, 2 à toi')
+  expect(await ui.find({ type: 'Text', text: /revue à valider/ })).toBeUndefined()
+  // Sa ligne garde « À valider » et « Ouvrir dans Plannotator », dans le groupe des priorités.
+  expect(await pastille(ui, 'À valider')).toBeTruthy()
+  expect(await ui.find({ key: 'revue-ouvrir-5123' })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('priorités : « replierLeReste » replie « Suivi », « En cours » et « Terminé depuis peu » au départ', async ($, on) => {
+  const snap = avecPriorites({ replierLeReste: true })
+  snap.sessions = [
+    ...snap.sessions.map(s => (s.id === 'local_c' ? { ...s, suivi: true } : s)),
+    session('local_r', 'Sans suite', 'fini', 60, '17/11 14:00', { minutes: 90, vu: true }),
+  ]
+  await lancer($, on, snap)
+  const ui = await $.ui.mount(pane())
+  // Les bandes restent, avec « déplier » ; leurs lignes sont cachées.
+  for (const nom of ['SUIVI', 'EN COURS', 'TERMINÉ DEPUIS PEU']) expect(await ui.find({ type: 'Text', text: nom })).toBeTruthy()
+  for (const cle of ['suivi', 'cours', 'recent']) expect((await ui.find({ key: `replier-${cle}` }))?.props.label).toBe('▼ déplier')
+  // Les priorités, « À toi » et « Bloqué » restent ouverts.
+  for (const cle of ['prio', 'toi', 'bloque']) expect((await ui.find({ key: `replier-${cle}` }))?.props.label).toBe('▲ replier')
+  expect(await rangs(ui)).toEqual(['Bug prod', '#614', 'Autres agents', '#605', '#429', '#407'])
+  // Un clic déplie, un second replie.
+  await ui.press({ key: 'replier-cours' })
+  expect(await rangs(ui)).toEqual(['Bug prod', '#614', 'Autres agents', 'Release', '#501', '#500', '#605', '#429', '#407'])
+  expect((await ui.find({ key: 'replier-cours' }))?.props.label).toBe('▲ replier')
+  await ui.press({ key: 'replier-cours' })
+  expect(await rangs(ui)).not.toContain('Release')
+  expect((await ui.find({ key: 'replier-cours' }))?.props.label).toBe('▼ déplier')
+  await ui.unmount()
+})
+
+test('priorités : sans « replierLeReste », rien n\'est replié d\'office', async ($, on) => {
+  await lancer($, on, avecPriorites())
+  const ui = await $.ui.mount(pane())
+  expect((await ui.find({ key: 'replier-cours' }))?.props.label).toBe('▲ replier')
+  expect(await rangs(ui)).toContain('Release')
+  await ui.unmount()
+})
+
+test('priorités : quand la collecte ne rend pas les verrous, le panneau garde les derniers connus', async ($, on) => {
+  const snap = avecPriorites()
+  const { clock } = await lancer($, on, snap)
+  const ui = await $.ui.mount(pane())
+  expect(await ui.find({ key: 'verrou-0' })).toBeTruthy()
+  // Le passage suivant, sans GitHub : `null`.
+  ;(snap.priorites as Record<string, unknown>).verrous = null
+  await clock.advance(30_000)
+  expect(await ui.find({ key: 'verrou-0' })).toBeTruthy()
+  expect(await textes(ui)).toContain('1 verrou bloque · 1 en cours · 1 état inconnu · 2 à toi')
+  // Le cycle GitHub suivant rend des états neufs : ils remplacent les anciens.
+  ;(snap.priorites as Record<string, unknown>).verrous = [LEVE]
+  await clock.advance(60_000)
+  expect(await ui.find({ key: 'verrou-0' })).toBeUndefined()
+  expect(await textes(ui)).toContain('plus aucun verrou · 2 à toi')
+  await ui.unmount()
+})
+
+test('priorités : un fichier illisible le dit sous la première ligne, et le reste est celui de toujours', async ($, on) => {
+  await lancer($, on, avecPriorites({}, { priorites: { erreur: 'priorites.json illisible' } }))
+  const ui = await $.ui.mount(pane())
+  const avertissement = await ui.find({ type: 'Text', text: 'Priorités : le fichier priorites.json est illisible.' })
+  expect(avertissement?.props.color).toBe('warning')
+  expect(await ui.find({ key: 'replier-prio' })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^Lancement/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /Prod en ligne · 1 session t'attend · 1 à relire · 1 PR prête/ })).toBeTruthy()
+  expect(await rangs(ui)).toEqual(['Bug prod', 'Autres agents', '#614', 'Release', '#501', '#500', '#605', '#429', '#407'])
+  // L'avertissement vient juste sous la première ligne.
+  const t = await textes(ui)
+  expect(t.indexOf('Priorités : le fichier priorites.json est illisible.')).toBeLessThan(t.indexOf('À TOI'))
+  await ui.unmount()
+})
+
+test('sans « priorites » dans la collecte, l\'arbre est celui d\'avant, marques « prioritaire » comprises', async ($, on) => {
+  const snap: Record<string, unknown> = { ...SNAP }
+  const { ran } = await lancer($, on, snap)
+  const arbre = async () => {
+    const ui = await $.ui.mount(pane())
+    const noeuds = (await ui.findAll({})).map((x: { type?: string; key?: string; text?: string }) => [x.type, x.key ?? '', x.text ?? ''])
+    await ui.unmount()
+    return noeuds
+  }
+  const avant = await arbre()
+  // Des lignes marquées, mais pas de fichier : rien ne change.
+  const marque = avecPriorites()
+  snap.sessions = marque.sessions
+  snap.prs = marque.prs
+  snap.heure = '15:38:00'
+  const n = ran.length
+  const ui = await $.ui.mount(pane())
+  await ui.press({ key: 'maj' })
+  await ui.unmount()
+  await new Promise<void>(r => setTimeout(() => r(), 20))
+  expect(ran.length).toBeGreaterThan(n)
+  const apres = await arbre()
+  // The refresh landed: only the time of the update differs.
+  const sansHeure = (a: unknown[][]) => JSON.stringify(a).replace(/maj 15:3\d/g, 'maj')
+  expect(JSON.stringify(apres)).toContain('maj 15:38')
+  expect(sansHeure(apres)).toBe(sansHeure(avant))
+  expect(JSON.stringify(apres)).not.toMatch(/replier-prio|verrou-/)
+})

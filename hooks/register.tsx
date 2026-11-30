@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { AFaire, CleTri, Consignes, DetailGarde, EtatSession, Fiche, Pile, Pr, Resume, RevueSession, Session, Snapshot, Tache, Tri, Vue } from '../types'
+import type { AFaire, CleTri, Consignes, DetailGarde, EtatSession, Fiche, Pile, Pr, Priorites, Resume, RevueSession, Session, Snapshot, Tache, Tri, Verrou, Vue } from '../types'
 
 const PANE = 'cockpit'
 // The pane's title, unless the settings give another (« titre »).
@@ -28,7 +28,7 @@ const VUE_DEFAUT: Vue = {
 // Change a tag when the value's fields change: it declines what an earlier
 // version stored, which outlives a reload.
 const snapshot = atom({ plugin: 'agent-cockpit', key: 'snapshot' } as const, null as Snapshot | null, {
-  shape: 'snapshot-7',
+  shape: 'snapshot-8',
 })
 // Express summaries made in advance for the sessions that wait for the
 // person, shared through a file so that two panes do not make them twice.
@@ -193,7 +193,8 @@ const CLE_THEME: Record<NomTeinte, string> = {
 
 // The board is sorted by priority: what waits for the person, what runs by
 // itself, what is stuck. What is finished or stale comes last, on request.
-type Groupe = 'tete' | 'toi' | 'cours' | 'bloque' | 'suivi' | 'recent' | 'fini'
+// `prio` (named by « priorites.json ») comes before them all, only when that file is there.
+type Groupe = 'prio' | 'tete' | 'toi' | 'cours' | 'bloque' | 'suivi' | 'recent' | 'fini'
 type DefGroupe = { cle: Groupe; nom: string; aide: string }
 const GROUPES: DefGroupe[] = [
   { cle: 'tete', nom: 'Épinglé', aide: 'toujours en haut' },
@@ -305,13 +306,77 @@ type Ligne =
   | { sorte: 'session'; cle: string; etat: Etat; titre: string; quand: number; s: Session }
   | { sorte: 'pr'; cle: string; etat: Etat; titre: string; quand: number; p: Pr }
 
-function lignes(sessions: readonly Session[], prs: readonly Pr[]): Ligne[] {
+// With a priorities file (`prio`), a priority row that waits for the person
+// (one « À toi » would hold) moves up to the priorities group. A pinned session
+// stays pinned; a priority row that does not wait stays where it was.
+const monte = (etat: Etat, prio: boolean, prioritaire?: boolean): Etat =>
+  prio && prioritaire && etat.groupe === 'toi' ? { ...etat, groupe: 'prio' } : etat
+const sessionPrio = (s: Session, prio: boolean) => monte(etatSession(s), prio, s.prioritaire).groupe === 'prio'
+const prPrio = (p: Pr, prio: boolean) => monte(etatPr(p), prio, p.prioritaire).groupe === 'prio'
+
+function lignes(sessions: readonly Session[], prs: readonly Pr[], prio = false): Ligne[] {
   return [
     ...sessions.map(
-      (s): Ligne => ({ sorte: 'session', cle: `s-${s.id}`, etat: etatSession(s), titre: s.titre, quand: s.activite ?? 0, s }),
+      (s): Ligne => ({ sorte: 'session', cle: `s-${s.id}`, etat: monte(etatSession(s), prio, s.prioritaire), titre: s.titre, quand: s.activite ?? 0, s }),
     ),
-    ...prs.map((p): Ligne => ({ sorte: 'pr', cle: `pr-${p.numero}`, etat: etatPr(p), titre: p.titre, quand: p.maj, p })),
+    ...prs.map((p): Ligne => ({ sorte: 'pr', cle: `pr-${p.numero}`, etat: monte(etatPr(p), prio, p.prioritaire), titre: p.titre, quand: p.maj, p })),
   ]
+}
+
+// A lock's state, drawn with the board's own pills.
+const ETATS_VERROU: Record<Verrou['etat'], Etat> = {
+  bloque: { nom: 'Bloque', teinte: 'rouge', rang: 0, groupe: 'prio' },
+  leve: { nom: 'Levé', teinte: 'vert', rang: 0, groupe: 'prio' },
+  cours: { nom: 'En cours', teinte: 'bleu', rang: 0, groupe: 'prio' },
+  inconnu: { nom: 'Inconnu', teinte: 'gris', rang: 0, groupe: 'prio' },
+}
+const etatVerrou = (v: Verrou): Etat => ETATS_VERROU[v.etat] ?? ETATS_VERROU.inconnu
+
+// The groups folded at first when the priorities file asks for it (« replierLeReste »).
+const REPLIES_DEPART: Groupe[] = ['suivi', 'cours', 'recent']
+
+// The collector reads the locks on the GitHub cycle only; in between it gives
+// `null`, and the last known states stand.
+function garderVerrous(neuf: Priorites | undefined, avant: Priorites | undefined): Priorites | undefined {
+  if (!neuf || neuf.erreur || neuf.verrous != null) return neuf
+  return { ...neuf, verrous: avant && !avant.erreur ? (avant.verrous ?? null) : null }
+}
+
+// How many locks are in each state. Only when every one is lifted is the way said to be clear.
+function compteVerrous(verrous: readonly Verrou[]) {
+  const n = (etat: Verrou['etat']) => verrous.filter(v => etatVerrou(v) === ETATS_VERROU[etat]).length
+  return { bloquent: n('bloque'), cours: n('cours'), inconnus: n('inconnu'), tousLeves: n('leve') === verrous.length }
+}
+const etatsInconnus = (n: number) => (n === 1 ? '1 état inconnu' : `${n} états inconnus`)
+
+// The priorities group's band: the locks that hold, those still running, the
+// unknown ones, then the rows.
+function resumePriorites(verrous: readonly Verrou[] | null, aToi: number): string {
+  const parts: string[] = []
+  if (verrous && verrous.length > 0) {
+    const c = compteVerrous(verrous)
+    if (c.bloquent > 0) parts.push(c.bloquent === 1 ? '1 verrou bloque' : `${c.bloquent} verrous bloquent`)
+    else if (c.tousLeves) parts.push('plus aucun verrou')
+    if (c.cours > 0) parts.push(`${c.cours} en cours`)
+    if (c.inconnus > 0) parts.push(etatsInconnus(c.inconnus))
+  }
+  parts.push(aToi > 0 ? `${aToi} à toi` : "rien ne t'attend")
+  return parts.join(' · ')
+}
+
+// The priorities in one phrase, at the head of the pane's first row: « Lancement :
+// 3 verrous, 1 à toi ». Before the locks are first read, nothing is said of them.
+function phrasePriorites(titre: string, verrous: readonly Verrou[] | null, aToi: number): string {
+  const parts: string[] = []
+  if (verrous) {
+    const c = compteVerrous(verrous)
+    if (c.bloquent > 0) parts.push(pluriel(c.bloquent, 'verrou'))
+    else if (c.tousLeves) parts.push('aucun verrou')
+    else if (c.cours > 0) parts.push(`${c.cours} en cours`)
+    else if (c.inconnus > 0) parts.push(etatsInconnus(c.inconnus))
+  }
+  if (aToi > 0) parts.push(`${aToi} à toi`)
+  return `${titre} : ${parts.length > 0 ? parts.join(', ') : "rien ne t'attend"}`
 }
 
 function alpha(a: string, b: string): number {
@@ -463,6 +528,7 @@ async function collecter($: EngineInterface, mode: Collecte): Promise<{ favori: 
       sante: avecPrs ? data.sante : old?.sante,
       orphelines: avecPrs ? data.orphelines : old?.orphelines,
       auteurs: avecPrs ? data.auteurs : old?.auteurs,
+      priorites: garderVerrous(data.priorites, old?.priorites),
     }))
     // Only where the pane is shown (it then refreshes on a timer): a session
     // that merely loaded the mod makes no summary.
@@ -1044,7 +1110,22 @@ export const register: Register = on => {
           })
     // The open Plannotator reviews that no session's row shows.
     const revues = data.revues ?? []
-    const aFaire = resume(data.sessions, prsVues, revues.length)
+    // The priorities file (« priorites.json »): without it, or unreadable, the pane is as it ever was.
+    const avecPrio = !!data.priorites && !data.priorites.erreur
+    const verrous = avecPrio ? (data.priorites?.verrous ?? null) : null
+    const prioSessions = data.sessions.filter(s => sessionPrio(s, avecPrio))
+    const prioPrs = (prsVues ?? []).filter(p => prPrio(p, avecPrio))
+    const phrase = avecPrio
+      ? phrasePriorites(data.priorites?.titre || 'Priorités', verrous, prioSessions.length + prioPrs.length)
+      : ''
+    // What waits besides, the priority rows left out: they are not counted twice.
+    const resteBrut = resume(
+      data.sessions.filter(s => !prioSessions.includes(s)),
+      prsVues == null ? prsVues : prsVues.filter(p => !prioPrs.includes(p)),
+      revues.length,
+    )
+    // After the priorities' phrase, « rien ne t'attend » would contradict it: it is left out.
+    const aFaire = phrase && resteBrut === "rien ne t'attend" ? '' : resteBrut
     const consignes = { ...CONSIGNES_DEFAUT, ...(data.consignes ?? {}) }
     // The word on an approved PR: the team's own label.
     const motOk = data.labelOk || 'approuvée'
@@ -1070,13 +1151,14 @@ export const register: Register = on => {
       const enCours = data.sessions.filter(s => s.etat === 'travaille').length
       return (
         <Box flexDirection="column">
+          {phrase ? <Text>{phrase}</Text> : null}
           {prod ? (
             <Text>
               <Text color={prod.couleur}>{G.actif}</Text>
               {` ${prod.texte}`}
             </Text>
           ) : null}
-          <Text>{aFaire}</Text>
+          {aFaire ? <Text>{aFaire}</Text> : null}
           <Text dimColor>
             {`${enCours} en cours · ${data.prs ? `${data.prs.length} PR ouvertes` : 'PR : en attente de GitHub'}`}
           </Text>
@@ -1085,20 +1167,28 @@ export const register: Register = on => {
     }
 
     const resumes = v.resumes ?? {}
-    const toutes = trier(lignes(data.sessions, prsVues ?? []), v.tri)
+    const toutes = trier(lignes(data.sessions, prsVues ?? [], avecPrio), v.tri)
     const duGroupe = (g: Groupe) => toutes.filter(l => l.etat.groupe === g)
     const nbFinies = duGroupe('fini').length
     const ouvertes = new Set((prsVues ?? []).filter(p => !p.enMerge).map(p => p.numero))
     const choisies = v.selection.filter(n => ouvertes.has(n))
     // « À toi » always shows, even empty; what is finished or stale only on request.
     const notesAFaire = data.aFaire ?? []
-    const groupes = GROUPES.filter(g =>
-      g.cle === 'toi'
-        ? true
-        : g.cle === 'fini'
-          ? v.toutesSessions && nbFinies > 0
-          : duGroupe(g.cle).length > 0 || (g.cle === 'tete' && notesAFaire.length > 0),
-    )
+    // The priorities group, first of all, whenever the file is there; even empty, its band says so.
+    const groupePrio: DefGroupe = { cle: 'prio', nom: data.priorites?.titre || 'Priorités', aide: '' }
+    const groupes = [
+      ...(avecPrio ? [groupePrio] : []),
+      ...GROUPES.filter(g =>
+        g.cle === 'toi'
+          ? true
+          : g.cle === 'fini'
+            ? v.toutesSessions && nbFinies > 0
+            : duGroupe(g.cle).length > 0 || (g.cle === 'tete' && notesAFaire.length > 0),
+      ),
+    ]
+    // « replierLeReste »: these groups start folded, and a press on their band
+    // turns that round, as the fold kept by the pane now marks a change from it.
+    const replieDepart = (g: Groupe) => avecPrio && !!data.priorites?.replierLeReste && REPLIES_DEPART.includes(g)
 
     // A state: the mockup's pill, a word in small semibold type on its tint,
     // in a rounded line of the same tint.
@@ -1811,12 +1901,88 @@ export const register: Register = on => {
       </Box>
     )
 
+    // A lock of the priorities file: its state's pill in the state column, its
+    // text, its detail in grey (cut at the edge), and ↗ where it has an address.
+    const ligneVerrou = (x: Verrou, i: number) => {
+      const etat = etatVerrou(x)
+      const texte = (
+        <Box flexGrow={1} flexShrink={1} overflow="hidden">
+          <Text wrap="truncate-end">
+            {x.texte}
+            {x.detail ? <Text dimColor>{` · ${x.detail}`}</Text> : null}
+          </Text>
+        </Box>
+      )
+      const ouvrir = x.url
+        ? icone(`verrou-${i}`, G.ouvrir, 'Ouvrir sur GitHub', () => $.process.run(['/usr/bin/open', x.url]), 'droite', true)
+        : null
+      if (!large) {
+        return (
+          <Box key={`verrou-ligne-${i}`} flexDirection="row" alignItems="center" gap={1} paddingX={1}>
+            <Box paddingLeft={C_MARQUE + 1} flexShrink={0}>
+              <Box key={`verrou-etat-${i}`} width={C_ETAT} flexShrink={0} alignItems="center">
+                {pastille(etat)}
+              </Box>
+            </Box>
+            {texte}
+            {ouvrir}
+          </Box>
+        )
+      }
+      return (
+        <Box key={`verrou-ligne-${i}`} flexDirection="row" alignItems="center" gap={1} paddingX={1}>
+          <Box width={C_MARQUE} flexShrink={0} />
+          <Box width={C_ETAT} flexShrink={0} alignItems="center">
+            {pastille(etat)}
+          </Box>
+          {texte}
+          <Box width={C_ACTIONS} flexShrink={0} flexDirection="row" justifyContent="flex-end" gap="xs">
+            {ouvrir}
+          </Box>
+        </Box>
+      )
+    }
+
     const groupe = (g: DefGroupe) => {
       const rangs = duGroupe(g.cle)
-      const plie = (v.replies ?? []).includes(g.cle)
+      const plie = replieDepart(g.cle) !== (v.replies ?? []).includes(g.cle)
       const notes = g.cle === 'tete' ? notesAFaire.length : 0
       const seules = g.cle === 'toi' ? revues.length : 0
       const nombre = rangs.length + seules
+      if (g.cle === 'prio') {
+        const liste = verrous ?? []
+        const contenu = liste.length + rangs.length > 0
+        return (
+          <Box key="groupe-prio" flexDirection="column">
+            <Box flexDirection="row" alignItems="center" gap={1} paddingX={1} backgroundColor={terminal ? undefined : pal.bande}>
+              <Text weight="bold">{g.nom.toUpperCase()}</Text>
+              <Text dimColor>{resumePriorites(verrous, rangs.length)}</Text>
+              {contenu ? (
+                <>
+                  <Box flexGrow={1} />
+                  <Button
+                    key="replier-prio"
+                    plain
+                    label={plie ? `${G.descend}${ESPACE}déplier` : `${G.monte}${ESPACE}replier`}
+                    onPress={() =>
+                      void update($, vue, (x: Vue) => {
+                        const replies = x.replies ?? []
+                        return { ...VUE_DEFAUT, ...x, replies: replies.includes('prio') ? replies.filter(c => c !== 'prio') : [...replies, 'prio'] }
+                      })
+                    }
+                  />
+                </>
+              ) : null}
+            </Box>
+            {contenu && !plie ? (
+              <Box flexDirection="column" rowGap="xs" paddingY="xs">
+                {liste.map(ligneVerrou)}
+                {rangs.map(ligne)}
+              </Box>
+            ) : null}
+          </Box>
+        )
+      }
       return (
         <Box key={`groupe-${g.cle}`} flexDirection="column">
           <Box
@@ -1985,8 +2151,9 @@ export const register: Register = on => {
         <Box flexDirection="row" alignItems="center" gap={1}>
           <Box flexGrow={1} flexShrink={1} overflow="hidden">
             <Text wrap="truncate-end">
+              {phrase ? `${phrase}${prod || aFaire ? ' · ' : ''}` : null}
               {prod ? <Text color={prod.couleur}>{G.actif}</Text> : null}
-              {prod ? ` ${prod.texte} · ${aFaire}` : aFaire}
+              {prod ? ` ${prod.texte}${aFaire ? ` · ${aFaire}` : ''}` : aFaire}
             </Text>
           </Box>
           <Text dimColor tabular>
@@ -1994,6 +2161,7 @@ export const register: Register = on => {
           </Text>
           {icone('maj', G.actualiser, 'Actualiser', () => rafraichir($, 'complet'), 'ligne', true)}
         </Box>
+        {data.priorites?.erreur ? <Text color="warning">Priorités : le fichier priorites.json est illisible.</Text> : null}
         {data.erreur ? <Text color="warning">Dernière collecte en échec : valeurs précédentes affichées.</Text> : null}
         {data.configErreur ? <Text color="warning">{data.configErreur}</Text> : null}
         {essai}

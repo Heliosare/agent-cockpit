@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 try:
@@ -761,9 +762,10 @@ def est_suivie(titre, prefixes):
     return any(t.startswith(str(p).strip().lower()) for p in prefixes if str(p).strip())
 
 
-def auteurs_des_pr():
+def auteurs_des_pr(titres=None):
     """Pour chaque PR, la session qui l'a ouverte (la plus récente), archivée ou non : de quoi résumer
-    le travail derrière une PR. {numéro: {"id", "cli", "activite"}}"""
+    le travail derrière une PR. {numéro: {"id", "cli", "activite"}}
+    `titres` : un dict rempli au passage du vrai titre de chacune de ces sessions, par identifiant."""
     out = {}
     for f in glob.glob(os.path.join(SESSIONS, "*", "*", "local_*.json")):
         try:
@@ -779,6 +781,8 @@ def auteurs_des_pr():
             act = d.get("lastActivityAt") or 0
             if str(n) not in out or act > out[str(n)]["activite"]:
                 out[str(n)] = {"id": d.get("sessionId"), "cli": d.get("cliSessionId"), "activite": act}
+                if titres is not None:
+                    titres[d.get("sessionId")] = d.get("title") or ""
     return out
 
 
@@ -794,9 +798,201 @@ def surnom_epingle(titre, epingles):
     return ""
 
 
-def sessions(cli_id, suivre=(), vus=None, epingles=None, ouvertes=(), accords=(), avec_revues=True):
+def est_prioritaire(titre, mots):
+    """Le titre contient-il un des mots de « priorites.json », en mot entier, sans tenir compte de la casse ?"""
+    t = str(titre or "")
+    return any(re.search(r"(?<!\w)" + re.escape(m) + r"(?!\w)", t, re.I) for m in mots or () if m)
+
+
+PRIORITES_TITRE = "Priorités"
+PRIORITES_ILLISIBLE = {"erreur": "priorites.json illisible"}
+VERROUS_MAX = 8
+JOUR_ISO = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def entier_positif(v):
+    """Un numéro de ticket ou de PR : un entier (ou des chiffres), sinon None."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int) and v > 0:
+        return v
+    if isinstance(v, str) and v.strip().isdigit() and int(v) > 0:
+        return int(v)
+    return None
+
+
+def source_verrou(v):
+    """La source d'un verrou, la première reconnue dans cet ordre : workflow, issue, pr, fait. None sinon."""
+    if isinstance(v.get("workflow"), str) and v["workflow"].strip():
+        branche = v.get("branche")
+        return {"workflow": v["workflow"].strip(), "branche": branche.strip() if isinstance(branche, str) else ""}
+    if entier_positif(v.get("issue")):
+        return {"issue": entier_positif(v.get("issue"))}
+    if entier_positif(v.get("pr")):
+        return {"pr": entier_positif(v.get("pr"))}
+    if isinstance(v.get("fait"), bool):
+        depuis = v.get("depuis")
+        valide = isinstance(depuis, str) and JOUR_ISO.match(depuis.strip())
+        if valide:
+            try:
+                datetime.strptime(depuis.strip(), "%Y-%m-%d")
+            except ValueError:
+                valide = False
+        return {"fait": v["fait"], "depuis": depuis.strip() if valide else ""}
+    return None
+
+
+def lire_priorites(dossier):
+    """Le fichier « priorites.json », à côté des réglages : None s'il n'existe pas, PRIORITES_ILLISIBLE s'il ne
+    se lit pas (JSON faux, pas un objet), sinon {"titre", "mots", "verrous", "replierLeReste"}. Une valeur de
+    mauvais type est ignorée ; au plus VERROUS_MAX verrous, ceux qui ont un texte."""
+    try:
+        with open(os.path.join(dossier, "priorites.json"), encoding="utf-8") as f:
+            x = json.load(f)
+    except FileNotFoundError:
+        return None
+    except Exception:
+        return dict(PRIORITES_ILLISIBLE)
+    if not isinstance(x, dict):
+        return dict(PRIORITES_ILLISIBLE)
+    titre = x.get("titre")
+    titre = titre.strip() if isinstance(titre, str) and titre.strip() else PRIORITES_TITRE
+    mots = [m.strip() for m in x.get("mots") or [] if isinstance(m, str) and m.strip()] if isinstance(x.get("mots"), list) else []
+    verrous = []
+    for v in x.get("verrous") if isinstance(x.get("verrous"), list) else []:
+        if not isinstance(v, dict) or not isinstance(v.get("texte"), str) or not v["texte"].strip():
+            continue
+        verrous.append({"texte": masque(v["texte"].strip()[:120]), "source": source_verrou(v)})
+        if len(verrous) >= VERROUS_MAX:
+            break
+    return {"titre": masque(titre[:60]), "mots": mots, "verrous": verrous, "replierLeReste": x.get("replierLeReste") is True}
+
+
+# Les conclusions d'un passage de workflow qui le font échouer.
+WORKFLOW_ECHEC = ("failure", "timed_out", "startup_failure", "action_required")
+# Celles d'un passage qu'on ignore : il n'a rien vérifié.
+WORKFLOW_IGNORE = ("cancelled", "skipped")
+
+
+def gh_json(argv, lancer):
+    """Lance une commande `gh` (20 s au plus) et lit sa réponse JSON ; None si elle échoue ou ne se lit pas."""
+    code, txt = lancer(argv, timeout=20)
+    if code != 0:
+        return None
+    try:
+        return json.loads(txt or "")
+    except Exception:
+        return None
+
+
+def le_jj_mm(ms):
+    """« le jj/mm à HH:MM », dans le fuseau réglé."""
+    return "le " + date_courte(ms).replace(" ", " à ", 1)
+
+
+def etat_workflow(passages):
+    """Les passages d'un workflow (gh run list) -> (état, détail, url)."""
+    garde = [p for p in passages if isinstance(p, dict)
+             and str(p.get("conclusion") or "").lower() not in WORKFLOW_IGNORE]
+    if not garde:
+        return "inconnu", "aucun passage", ""
+    for p in garde:
+        p["_ms"] = iso_ms(str(p.get("createdAt") or ""))
+    dernier = max(garde, key=lambda p: p["_ms"])
+    # Un même lancement produit plusieurs passages : ceux des deux minutes avant le plus récent comptent avec lui.
+    lancement = [p for p in garde if p["_ms"] >= dernier["_ms"] - 120_000]
+    quand, url = le_jj_mm(dernier["_ms"]), str(dernier.get("url") or "")
+    if any(str(p.get("status") or "").lower() != "completed" for p in lancement):
+        return "cours", f"en cours depuis {quand}", url
+    conclusions = [str(p.get("conclusion") or "").lower() for p in lancement]
+    if any(c in WORKFLOW_ECHEC for c in conclusions):
+        return "bloque", f"rouge depuis {quand}", url
+    if all(c == "success" for c in conclusions):
+        return "leve", f"verte depuis {quand}", url
+    # Une autre issue (neutre, périmée…) ne dit pas que la voie est libre.
+    return "inconnu", f"résultat inconnu {quand}", url
+
+
+def etat_verrou(v, repo, lancer=None):
+    """Un verrou lu dans « priorites.json » -> {"texte", "etat", "detail", "url"}. Ce qui ne se lit pas est
+    « inconnu », jamais « levé »."""
+    lancer = lancer or run
+    src = v.get("source")
+    sortie = lambda etat, detail, url="": {"texte": v.get("texte", ""), "etat": etat, "detail": detail, "url": url}
+    if not src:
+        return sortie("inconnu", "source inconnue")
+    if "fait" in src:
+        detail = "fait" if src["fait"] else "à faire"
+        if src.get("depuis"):
+            a, m, j = src["depuis"].split("-")
+            detail += f", noté le {j}/{m}"
+        return sortie("leve" if src["fait"] else "bloque", detail)
+    if not repo:
+        return sortie("inconnu", "aucun dépôt réglé")
+    muet = sortie("inconnu", "GitHub ne répond pas")
+    if "issue" in src:
+        n = src["issue"]
+        x = gh_json(["gh", "issue", "view", str(n), "--repo", repo, "--json", "state,url"], lancer)
+        if not isinstance(x, dict):
+            return muet
+        etat = str(x.get("state") or "").upper()
+        if etat == "OPEN":
+            return sortie("bloque", f"ticket #{n} ouvert", str(x.get("url") or ""))
+        if etat == "CLOSED":
+            return sortie("leve", f"ticket #{n} fermé", str(x.get("url") or ""))
+        return muet
+    if "pr" in src:
+        n = src["pr"]
+        x = gh_json(["gh", "pr", "view", str(n), "--repo", repo, "--json", "state,url"], lancer)
+        if not isinstance(x, dict):
+            return muet
+        etat, url = str(x.get("state") or "").upper(), str(x.get("url") or "")
+        if etat == "MERGED":
+            return sortie("leve", f"PR #{n} mergée", url)
+        if etat == "OPEN":
+            return sortie("bloque", f"PR #{n} pas encore mergée", url)
+        if etat == "CLOSED":
+            return sortie("bloque", f"PR #{n} fermée sans merge", url)
+        return muet
+    argv = ["gh", "run", "list", "--repo", repo, "--workflow", src["workflow"]]
+    if src.get("branche"):
+        argv += ["--branch", src["branche"]]
+    x = gh_json(argv + ["--limit", "10", "--json", "status,conclusion,createdAt,url"], lancer)
+    if not isinstance(x, list):
+        return muet
+    return sortie(*etat_workflow(x))
+
+
+def priorites_sortie(lu, repo, avec_github, lancer=None):
+    """Ce que la sortie dit des priorités : None sans fichier ; l'erreur s'il est illisible ; sinon titre,
+    replierLeReste et l'état des verrous, lus sur GitHub seulement avec `avec_github` (sinon `None` : le
+    panneau garde les derniers connus). Les verrous sont lus en parallèle, chacun en 20 s au plus."""
+    if lu is None:
+        return None
+    if "erreur" in lu:
+        return dict(PRIORITES_ILLISIBLE)
+    verrous = None
+    if avec_github:
+        with ThreadPoolExecutor(max_workers=VERROUS_MAX) as pool:
+            verrous = list(pool.map(lambda v: etat_verrou(v, repo, lancer), lu["verrous"]))
+    return {"titre": lu["titre"], "replierLeReste": lu["replierLeReste"], "verrous": verrous}
+
+
+def marquer_prs(liste, auteurs, titres, mots):
+    """Marque `prioritaire` chaque PR dont la session qui l'a ouverte est prioritaire (par son titre), ou dont
+    le titre l'est. `auteurs` : voir `auteurs_des_pr` ; `titres` : le titre de chaque session, par identifiant."""
+    if not mots:
+        return
+    for p in liste or []:
+        a = (auteurs or {}).get(str(p.get("numero"))) or {}
+        if est_prioritaire((titres or {}).get(a.get("id")), mots) or est_prioritaire(p.get("titre"), mots):
+            p["prioritaire"] = True
+
+
+def sessions(cli_id, suivre=(), vus=None, epingles=None, ouvertes=(), accords=(), avec_revues=True, mots=()):
     """`vus` : les sessions marquées « vue » depuis le panneau, {id: activité au moment du clic}.
-    `ouvertes` : les revues Plannotator ouvertes, rattachées chacune à la ligne de sa session."""
+    `ouvertes` : les revues Plannotator ouvertes, rattachées chacune à la ligne de sa session.
+    `mots` : ceux de « priorites.json » ; une session dont le vrai titre en contient un est prioritaire."""
     out, me = [], {"favori": False}
     vus = vus or {}
     now = time.time() * 1000
@@ -821,6 +1017,9 @@ def sessions(cli_id, suivre=(), vus=None, epingles=None, ouvertes=(), accords=()
         siennes = [r for r in ouvertes if d.get("cliSessionId") and r.get("cli") == d.get("cliSessionId")]
         s = classer_session(d, now, revues=siennes, accords=accords, avec_revues=avec_revues)
         s["suivi"] = suivie
+        # Son vrai titre, pas son surnom d'épingle.
+        if est_prioritaire(d.get("title"), mots):
+            s["prioritaire"] = True
         if surnom:
             # Épinglée : tout en haut du tableau, sous son surnom.
             s["epingle"], s["titre"] = True, surnom
@@ -1217,9 +1416,12 @@ def main():
         vus = {}
     dossier_pn = dossier_plannotator(cfg)
     ouvertes = revues(dossier_pn, os.path.dirname(cfg_path))
+    # « priorites.json », à côté des réglages : facultatif.
+    prio = lire_priorites(os.path.dirname(cfg_path))
+    mots = prio["mots"] if prio and "erreur" not in prio else []
     sess, me = sessions(cli_id, suivre if isinstance(suivre, list) else [suivre], vus if isinstance(vus, dict) else {},
                         cfg.get("epingles") if isinstance(cfg.get("epingles"), list) else [], ouvertes, mots_accord(cfg),
-                        bool(dossier_pn))
+                        bool(dossier_pn), mots)
     piles, autres = localhost(cfg, ports_ecoute())
     data = {"sessions": sess, "moi": me, "piles": piles, "autresPiles": autres,
             "systeme": systeme(cfg), "configErreur": cfg_err, "heure": time.strftime("%H:%M:%S"),
@@ -1238,10 +1440,15 @@ def main():
             listees = {p["numero"] for p in data["prs"]}
             for x in sess:
                 x["prsOuvertes"] = [n for n in x.get("prsOuvertes") or [] if n in listees]
-        data["auteurs"] = auteurs_des_pr()
+        titres = {}
+        data["auteurs"] = auteurs_des_pr(titres)
+        marquer_prs(data["prs"], data["auteurs"], titres, mots)
         data["orphelines"] = orphelines(piles, branches_fermees(cfg))
     if "--sante" in flags:
         data["sante"] = sante(cfg)
+    prio_sortie = priorites_sortie(prio, str(cfg.get("repo") or "").strip(), "--prs" in flags)
+    if prio_sortie is not None:
+        data["priorites"] = prio_sortie
     print(json.dumps(data, ensure_ascii=False))
 
 

@@ -22,6 +22,7 @@ Contributions welcome: open an issue, or a pull request with the tests passing (
 
 ## Ce qu'il montre
 
+- **Tes priorités**, si tu en déclares (voir « Priorités ») : tout en haut, ce qui bloque ton projet prioritaire et ce qui t'y attend.
 - **Trois groupes**, sessions et PR mélangées : « À toi » (une revue Plannotator attend ta décision, une session t'attend ou est à relire, une PR est prête), « En cours », « Bloqué » (CI rouge, conflit, contrôle manquant). Un quatrième, « Terminé ou ancien », s'ouvre à la demande.
 - **Sous une session qui t'attend** : sa question en entier, puis ce que tu peux y faire. Une revue Plannotator ouverte s'affiche sur la ligne de sa session, avec « Ouvrir dans Plannotator ». Une revue fermée sans décision le dit, avec « Faire rouvrir la revue ». Une question qui demande un merge, un push ou un accord se répond dans la session : le panneau propose seulement de l'ouvrir. Sinon, les réponses que la session a proposées, ou celles des réglages, en un clic.
 - **Sous une PR en conflit** : « Résoudre le conflit », ou « sa session y travaille » quand la session qui a ouvert la PR s'en occupe déjà.
@@ -131,6 +132,38 @@ Une consigne est un texte à trous. Le panneau remplit les trous puis envoie le 
 ### Le résumé express
 
 Si un script exécutable se trouve à `~/.claude/skills/qct/qct`, ou au chemin donné par `qct`, chaque session reçoit un bouton ≡. Pour les sessions de « À toi » et celles terminées depuis moins de trois jours, le panneau lance ce script dès que leur tour se termine, une fois par tour, et garde le résultat dans `~/.claude/agent-cockpit/resumes.json` : le bouton ne fait qu'afficher. Pour les autres sessions, le bouton le lance à la demande. Si le script imprime une ligne qui commence par `(qct :`, le panneau la prend pour une erreur : il l'affiche, ne garde pas ce résumé et réessaie dix minutes plus tard. Sans script, pas de bouton.
+
+## Priorités
+
+Pour voir d'un coup d'œil ce qui bloque ton projet prioritaire et ce qui t'y attend, pose `priorites.json` à côté des réglages (`~/.claude/agent-cockpit/priorites.json`). Il est relu à chaque rafraîchissement.
+
+```json
+{
+  "titre": "Lancement",
+  "mots": ["lancement"],
+  "verrous": [
+    { "texte": "Contrôles de la branche principale", "workflow": "ci.yml", "branche": "main" },
+    { "texte": "Dernier ticket bloquant", "issue": 12 },
+    { "texte": "Migration des données", "pr": 34 },
+    { "texte": "Relecture finale", "fait": false, "depuis": "2026-01-15" }
+  ],
+  "replierLeReste": true
+}
+```
+
+Le panneau ouvre alors un groupe tout en haut du tableau, avant « Épinglé », sous le nom `titre` (« Priorités » par défaut). La première ligne du panneau commence par lui : « Lancement : 3 verrous, 1 à toi ».
+
+- `mots` : une session est prioritaire quand son vrai titre (pas son surnom d'épingle) contient un de ces mots, en mot entier, majuscules ou non : « Démo lancement 2 » oui, « relancement » non. Une PR l'est quand la session qui l'a ouverte l'est, ou quand son propre titre contient un de ces mots. Celles qui t'attendent (ce que « À toi » montrerait) montent dans le groupe, avec leurs boutons habituels, et ne sont plus comptées ailleurs. Les autres restent dans leur groupe.
+- `verrous` : ce qui bloque, 8 au plus, chacun avec son `texte` et une source. Chacun s'affiche avec une pastille : « Bloque », « Levé », « En cours » ou « Inconnu », et ↗ pour l'ouvrir sur GitHub.
+  - `workflow` (et `branche`, facultative) : le dernier lancement de ce workflow. Rouge : « Bloque » ; vert : « Levé » ; encore en cours : « En cours ». Les passages annulés ou sautés ne comptent pas.
+  - `issue` : un ticket ouvert bloque, fermé il est levé.
+  - `pr` : une PR mergée est levée ; ouverte, ou fermée sans merge, elle bloque.
+  - `fait` : tenu à la main, `true` ou `false`, avec `depuis` (AAAA-MM-JJ) si tu veux noter le jour.
+
+  Les verrous sont relus toutes les 90 s, avec les PR ; les sources GitHub dans le dépôt `repo`. Ce qui ne se lit pas (GitHub muet, pas de dépôt réglé, source inconnue) est « Inconnu », jamais « Levé ».
+- `replierLeReste` : `true` replie au départ « Suivi », « En cours » et « Terminé depuis peu » ; leur bande reste, « déplier » les rouvre.
+
+Sans ce fichier, le panneau est celui de toujours. Un fichier illisible le dit sous la première ligne, et le reste s'affiche comme sans fichier.
 
 ## Développer
 
